@@ -1,0 +1,38 @@
+[package]
+name = "sandboxiy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bevy = { version = "0.15", default-features = false, features = [
+    "bevy_asset",
+    "bevy_core_pipeline",
+    "bevy_gizmos",
+    "bevy_render",
+    "bevy_sprite",
+    "bevy_text",
+    "bevy_ui",
+    "bevy_winit",
+    "default_font",
+    "multi_threaded",
+    "x11",
+    "wayland",
+] }
+
+# Keep dependencies fast in dev builds so 60 FPS works out of the box.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 2
+
+# Release profile: maximum speed for our pixel engine, minimum binary size for Bevy & deps.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.release.package."*"]
+opt-level = "z"

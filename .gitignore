@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+sandboxiy_world.bin
+*.zip
+*.tar.gz
+.DS_Store
+Thumbs.db
