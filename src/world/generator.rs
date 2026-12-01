@@ -1,6 +1,7 @@
 //! Infinite deterministic chunked procedural world generators for Overworld, Caverns, and Flat presets.
 
 use bevy::prelude::IVec2;
+use rayon::prelude::*;
 
 use crate::sim::grid::{
     world_to_chunk, BgWall, Cell, Chunk, WorldGrid, CHUNK_SIZE, CHUNK_SIZE_I32,
@@ -150,13 +151,8 @@ fn surface_height_at(x: i32, seed: u64) -> i32 {
     (sy.round() as i32).clamp(18, 90)
 }
 
-/// Generates chunk `(cx, cy)` deterministically if it is not already present in `grid.chunks`.
-/// Never overwrites an already-loaded chunk (preserving player edits).
-pub fn generate_chunk(grid: &mut WorldGrid, cx: i32, cy: i32, preset: WorldPreset, seed: u64) {
-    if grid.chunks.contains_key(&(cx, cy)) {
-        return;
-    }
-
+/// Pure deterministic chunk builder (thread-safe for parallel Rayon generation).
+pub fn build_chunk(cx: i32, cy: i32, preset: WorldPreset, seed: u64) -> Chunk {
     let mut chunk = Chunk::new_empty();
     match preset {
         WorldPreset::Overworld => fill_overworld_chunk(&mut chunk, cx, cy, seed),
@@ -166,11 +162,24 @@ pub fn generate_chunk(grid: &mut WorldGrid, cx: i32, cy: i32, preset: WorldPrese
 
     chunk.active = true;
     chunk.active_next = true;
+    chunk
+}
+
+/// Generates chunk `(cx, cy)` deterministically if it is not already present in `grid.chunks`.
+/// Never overwrites an already-loaded chunk (preserving player edits).
+#[allow(dead_code)]
+pub fn generate_chunk(grid: &mut WorldGrid, cx: i32, cy: i32, preset: WorldPreset, seed: u64) {
+    if grid.chunks.contains_key(&(cx, cy)) {
+        return;
+    }
+
+    let chunk = build_chunk(cx, cy, preset, seed);
     grid.chunks.insert((cx, cy), chunk);
     grid.loaded_chunks_count = grid.chunks.len();
 }
 
-/// Streams in any missing chunks within `[ccx - radius_x..=ccx + radius_x, ccy - radius_y..=ccy + radius_y]`.
+/// Streams in any missing chunks within `[ccx - radius_x..=ccx + radius_x, ccy - radius_y..=ccy + radius_y]`
+/// using multi-threaded parallel chunk generation.
 pub fn ensure_chunks_around(
     grid: &mut WorldGrid,
     center_x: i32,
@@ -181,13 +190,29 @@ pub fn ensure_chunks_around(
 ) {
     let ((ccx, ccy), _, _) = world_to_chunk(center_x, center_y);
     let seed = grid.seed;
+
+    let mut missing = Vec::new();
     for cy in (ccy - radius_y)..=(ccy + radius_y) {
         for cx in (ccx - radius_x)..=(ccx + radius_x) {
             if !grid.chunks.contains_key(&(cx, cy)) {
-                generate_chunk(grid, cx, cy, preset, seed);
+                missing.push((cx, cy));
             }
         }
     }
+
+    if missing.is_empty() {
+        return;
+    }
+
+    let built: Vec<((i32, i32), Chunk)> = missing
+        .into_par_iter()
+        .map(|(cx, cy)| ((cx, cy), build_chunk(cx, cy, preset, seed)))
+        .collect();
+
+    for (coord, chunk) in built {
+        grid.chunks.insert(coord, chunk);
+    }
+    grid.loaded_chunks_count = grid.chunks.len();
 }
 
 /// Clears `grid`, initializes seed & RNG, generates the initial chunk neighborhood around `(0, 40)`,
@@ -473,7 +498,7 @@ fn sample_surface_pool(
             if sy > 57 && wy >= 57 {
                 let kind = value_noise_1d(wx as f32 * 0.02, seed ^ 0x70C1);
                 if kind > 0.52 {
-                    Some(MaterialId::Acid)
+                    Some(MaterialId::HeavyWater)
                 } else {
                     Some(MaterialId::Slime)
                 }
@@ -726,8 +751,8 @@ fn sample_overworld_cave_fill(
     let xf = wx as f32;
     let yf = wy as f32;
 
-    // 1. Wooden cave bridges in upper/mid caves (y = 90..360)
-    if (95..=360).contains(&wy) {
+    // 1. Wooden cave bridges strictly in cool upper/mid caves (y = 95..300, never in VolcanicBadlands!)
+    if (95..300).contains(&wy) && biome != SurfaceBiome::VolcanicBadlands {
         let band = wy.rem_euclid(76);
         if band == 36 || band == 37 {
             let bridge_n = value_noise_2d(xf * 0.015, (wy / 76) as f32 * 0.7, seed ^ 0xB21D);
@@ -737,7 +762,7 @@ fn sample_overworld_cave_fill(
         }
     }
 
-    // 2. Ceiling/wall Glowstone, Fungus, and Plasma-lit crystals (purely from noise gradient!)
+    // 2. Ceiling/wall Glowstone, Fungus, and glowing Radium crystals (purely from noise gradient!)
     let edge_dist = cavern_val - cavern_thresh;
     if edge_dist > 0.0 && edge_dist < 0.042 {
         let above_val = fbm_2d(xf * 0.016, (wy - 3) as f32 * 0.020, seed ^ 0xC0DE_1, 3, 2.0, 0.5);
@@ -745,54 +770,66 @@ fn sample_overworld_cave_fill(
         if is_ceiling {
             let cluster = value_noise_2d(xf * 0.09, yf * 0.09, seed ^ 0x6100);
             if wy > 720 {
-                // Bioluminescent Abyss
-                if cluster > 0.78 {
-                    return Some(MaterialId::Plasma);
-                } else if cluster > 0.66 {
+                // Bioluminescent & radioactive Abyss (no spontaneous Plasma!)
+                if cluster > 0.76 {
+                    return Some(MaterialId::Radium);
+                } else if cluster > 0.64 {
                     return Some(MaterialId::Glowstone);
-                } else if cluster > 0.58 {
+                } else if cluster > 0.56 {
                     return Some(MaterialId::Fungus);
                 }
             } else if wy > 260 && cluster > 0.70 {
                 return Some(MaterialId::Glowstone);
-            } else if biome == SurfaceBiome::ToxicMire && wy < 260 && cluster > 0.64 {
+            } else if biome == SurfaceBiome::ToxicMire && wy < 180 && cluster > 0.64 {
                 return Some(MaterialId::Methane);
             }
         }
     }
 
-    // 3. Underground fluid pools in lower slices of caverns
+    // 3. Underground fluid pools in lower slices of caverns (zero wild Acid; Oil strictly in 220..340)
     let pool_band = wy.rem_euclid(88);
     if pool_band >= 68 {
         let pool_n = fbm_2d(xf * 0.008, yf * 0.010, seed ^ 0xF101, 2, 2.0, 0.5);
         if pool_n > 0.52 {
             if wy >= 480 {
                 return Some(MaterialId::Lava);
-            } else if wy >= 260 {
-                // Deep Caverns: Oil, Acid, Slime, Mercury
+            } else if wy >= 340 {
+                // Deep buffer strata (340..480) above Magma Depths: NO Oil, NO Acid!
+                let kind = value_noise_2d(xf * 0.007, yf * 0.007, seed ^ 0xD339);
+                return Some(if kind < 0.30 {
+                    MaterialId::Water
+                } else if kind < 0.56 {
+                    MaterialId::HeavyWater
+                } else if kind < 0.80 {
+                    MaterialId::Slime
+                } else {
+                    MaterialId::Mercury
+                });
+            } else if wy >= 220 {
+                // Mid-depth cool caves (220..340): Oil, HeavyWater, Slime, Mercury (no wild Acid!)
                 let kind = value_noise_2d(xf * 0.007, yf * 0.007, seed ^ 0xD339);
                 return Some(if kind < 0.25 {
                     MaterialId::Oil
-                } else if kind < 0.50 {
-                    MaterialId::Acid
-                } else if kind < 0.76 {
+                } else if kind < 0.52 {
+                    MaterialId::HeavyWater
+                } else if kind < 0.78 {
                     MaterialId::Slime
                 } else {
                     MaterialId::Mercury
                 });
             } else if wy >= 90 {
-                // Upper caves influenced by surface biome
+                // Upper caves (90..220) influenced by surface biome (no Lava, no Acid, no Oil!)
                 return Some(match biome {
                     SurfaceBiome::FrozenTundra => MaterialId::Cryo,
-                    SurfaceBiome::GoldenDesert => MaterialId::Oil,
+                    SurfaceBiome::GoldenDesert => MaterialId::Water,
                     SurfaceBiome::ToxicMire => {
                         if pool_n > 0.64 {
-                            MaterialId::Acid
+                            MaterialId::HeavyWater
                         } else {
                             MaterialId::Slime
                         }
                     }
-                    SurfaceBiome::VolcanicBadlands => MaterialId::Lava,
+                    SurfaceBiome::VolcanicBadlands => MaterialId::Mercury,
                     SurfaceBiome::LushForest => MaterialId::Water,
                 });
             }
@@ -887,30 +924,39 @@ fn sample_overworld_solid(
                 }
             }
             SurfaceBiome::GoldenDesert => {
-                let oil_n = fbm_2d(xf * 0.04, yf * 0.04, seed ^ 0x011E, 2, 2.0, 0.5);
-                if oil_n > 0.77 {
-                    return MaterialId::Oil;
+                if wy >= 220 {
+                    let oil_n = fbm_2d(xf * 0.04, yf * 0.04, seed ^ 0x011E, 2, 2.0, 0.5);
+                    if oil_n > 0.77 {
+                        return MaterialId::Oil;
+                    }
                 }
             }
             SurfaceBiome::VolcanicBadlands => {
-                let gp_n = fbm_2d(xf * 0.055, yf * 0.055, seed ^ 0x6009, 2, 2.0, 0.5);
-                if gp_n > 0.76 {
-                    return MaterialId::Gunpowder;
+                let v_n = fbm_2d(xf * 0.055, yf * 0.055, seed ^ 0x6009, 2, 2.0, 0.5);
+                if v_n > 0.77 {
+                    return MaterialId::Copper;
+                } else if v_n > 0.71 {
+                    return MaterialId::Coal;
+                } else if v_n < 0.28 {
+                    return MaterialId::Obsidian;
                 }
             }
             SurfaceBiome::ToxicMire => {
-                let meth_n = fbm_2d(xf * 0.05, yf * 0.05, seed ^ 0x7E74, 2, 2.0, 0.5);
-                if meth_n > 0.78 {
-                    return MaterialId::Methane;
+                if wy < 180 {
+                    let meth_n = fbm_2d(xf * 0.05, yf * 0.05, seed ^ 0x7E74, 2, 2.0, 0.5);
+                    if meth_n > 0.78 {
+                        return MaterialId::Methane;
+                    }
                 }
             }
             SurfaceBiome::LushForest => {}
         }
     }
 
-    // --- Depth-stratified ores, explosives, and bedrock/obsidian ---
+    // --- Depth-stratified ores, industrial/nuclear minerals, and bedrock/obsidian ---
     let ore1 = fbm_2d(xf * 0.065, yf * 0.065, seed ^ 0x0AE1, 2, 2.0, 0.5);
     let ore2 = fbm_2d(xf * 0.075, yf * 0.075, seed ^ 0x0AE2, 2, 2.0, 0.5);
+    let vein = fbm_2d(xf * 0.052, yf * 0.052, seed ^ 0x0AE3, 2, 2.0, 0.5);
 
     if wy > 720 {
         // The Abyss: Diamond, Gold, Glowstone, Obsidian
@@ -932,16 +978,20 @@ fn sample_overworld_solid(
     }
 
     if wy > 480 {
-        // Magma Depths: Diamond, Thermite/Gunpowder pockets, Obsidian walls
-        if ore1 > 0.77 {
+        // Magma Depths: Diamond, Uranium, Lead, Graphite, Copper, Obsidian walls (no spontaneous explosives!)
+        if ore1 > 0.78 {
             return MaterialId::Diamond;
         }
-        if ore2 > 0.77 {
-            return if (hash_2d(wx / 8, wy / 8, seed ^ 0x74E2) & 1) == 0 {
-                MaterialId::Thermite
-            } else {
-                MaterialId::Gunpowder
+        if ore2 > 0.76 {
+            return match hash_2d(wx / 10, wy / 10, seed ^ 0x74E2) % 4 {
+                0 => MaterialId::Uranium,
+                1 => MaterialId::Lead,
+                2 => MaterialId::Graphite,
+                _ => MaterialId::Copper,
             };
+        }
+        if ore1 < 0.22 {
+            return MaterialId::Copper;
         }
         let obs_n = fbm_2d(xf * 0.035, yf * 0.035, seed ^ 0x0B52, 2, 2.0, 0.5);
         return if obs_n > 0.56 {
@@ -952,12 +1002,23 @@ fn sample_overworld_solid(
     }
 
     if wy > 260 {
-        // Deep Caverns: Gold, Metal, Glowstone
-        if ore1 > 0.76 {
+        // Deep Caverns: Gold, Metal, Lead, Graphite, Copper (in mid strata <= 360), Glowstone
+        if ore1 > 0.77 {
             return MaterialId::Gold;
         }
         if ore2 > 0.76 {
             return MaterialId::Metal;
+        }
+        if wy <= 360 {
+            if vein > 0.75 {
+                return MaterialId::Lead;
+            }
+            if vein < 0.24 {
+                return MaterialId::Graphite;
+            }
+            if ore2 < 0.23 {
+                return MaterialId::Copper;
+            }
         }
         if ore1 < 0.21 {
             return MaterialId::Glowstone;
@@ -965,8 +1026,8 @@ fn sample_overworld_solid(
         return MaterialId::Stone;
     }
 
-    // Upper underground (y = 90..260): Coal, Metal, Gravel, Gold in desert
-    if ore1 > 0.74 {
+    // Upper underground (y = 90..260): Coal, Metal, Copper, Limestone, Gravel, Gold in desert
+    if ore1 > 0.75 {
         return MaterialId::Coal;
     }
     if ore2 > 0.76 {
@@ -975,6 +1036,14 @@ fn sample_overworld_solid(
         } else {
             MaterialId::Metal
         };
+    }
+    if wy >= 90 {
+        if vein > 0.75 {
+            return MaterialId::Copper;
+        }
+        if vein < 0.24 {
+            return MaterialId::Limestone;
+        }
     }
     let gravel_n = fbm_2d(xf * 0.04, yf * 0.04, seed ^ 0x67A0, 2, 2.0, 0.5);
     if gravel_n > 0.77 {
@@ -1036,13 +1105,20 @@ fn fill_caverns_chunk(chunk: &mut Chunk, cx: i32, cy: i32, seed: u64) {
                     continue;
                 }
 
-                // Wooden bridges spanning cavern chasms
-                let bridge_band = wy.rem_euclid(68);
-                if bridge_band == 30 || bridge_band == 31 {
-                    let bn = value_noise_2d(xf * 0.014, (wy.div_euclid(68)) as f32 * 0.8, seed ^ 0xCB21);
-                    if bn > 0.54 {
-                        chunk.cells[idx] = Cell::new(MaterialId::Wood, color_var_i32(wx, wy, seed));
-                        continue;
+                // Wooden bridges spanning cavern chasms (strictly above wy = 300, far from deep Lava!)
+                if wy < 300 {
+                    let bridge_band = wy.rem_euclid(68);
+                    if bridge_band == 30 || bridge_band == 31 {
+                        let bn = value_noise_2d(
+                            xf * 0.014,
+                            (wy.div_euclid(68)) as f32 * 0.8,
+                            seed ^ 0xCB21,
+                        );
+                        if bn > 0.54 {
+                            chunk.cells[idx] =
+                                Cell::new(MaterialId::Wood, color_var_i32(wx, wy, seed));
+                            continue;
+                        }
                     }
                 }
 
@@ -1059,7 +1135,9 @@ fn fill_caverns_chunk(chunk: &mut Chunk, cx: i32, cy: i32, seed: u64) {
                     }
                 }
 
-                // Subterranean fluid vats & lakes
+                // Subterranean fluid vats & lakes:
+                // - wy <= 360: ONLY Water, Slime, HeavyWater (NO wild Acid, NO Oil, NO Methane!)
+                // - wy > 360: ONLY Lava
                 let pool_band = wy.rem_euclid(84);
                 if pool_band >= 66 {
                     let pn = fbm_2d(xf * 0.009, yf * 0.011, seed ^ 0xCF10, 2, 2.0, 0.5);
@@ -1068,14 +1146,12 @@ fn fill_caverns_chunk(chunk: &mut Chunk, cx: i32, cy: i32, seed: u64) {
                             MaterialId::Lava
                         } else {
                             let kind = value_noise_2d(xf * 0.008, yf * 0.008, seed ^ 0xCF11);
-                            if kind < 0.34 {
+                            if kind < 0.42 {
                                 MaterialId::Water
-                            } else if kind < 0.58 {
+                            } else if kind < 0.72 {
                                 MaterialId::Slime
-                            } else if kind < 0.80 {
-                                MaterialId::Acid
                             } else {
-                                MaterialId::Lava
+                                MaterialId::HeavyWater
                             }
                         };
                         chunk.cells[idx] = Cell::new(fluid, color_var_i32(wx, wy, seed));
@@ -1356,5 +1432,59 @@ mod tests {
         assert_eq!(biome_at(0, 200, WorldPreset::Caverns, seed), "Кристальный грот");
         assert_eq!(biome_at(0, 400, WorldPreset::Caverns, seed), "Магмовые глубины");
         assert_eq!(biome_at(0, 700, WorldPreset::Caverns, seed), "Бездна");
+    }
+
+    #[test]
+    fn generated_world_has_no_spontaneous_explosions() {
+        // Test Overworld: surface spawn, Deep Caverns (0, 320), and Magma Depths (0, 520).
+        {
+            let mut grid = WorldGrid::new(0);
+            let spawn = init_world(&mut grid, WorldPreset::Overworld, 42_069);
+
+            for &(label, cx, cy) in &[
+                ("surface spawn", spawn.x, spawn.y),
+                ("Deep Caverns (0, 320)", 0, 320),
+                ("Magma Depths (0, 520)", 0, 520),
+            ] {
+                ensure_chunks_around(&mut grid, cx, cy, 8, 6, WorldPreset::Overworld);
+                grid.wake_all();
+                for _ in 0..80 {
+                    crate::sim::step::step_simulation(&mut grid, cx, cy);
+                }
+                assert_eq!(
+                    grid.explosion_shake, 0.0,
+                    "Overworld produced spontaneous explosion shake at {label}"
+                );
+                assert!(
+                    grid.pending_explosions.is_empty(),
+                    "Overworld queued spontaneous explosions at {label}"
+                );
+            }
+        }
+
+        // Test Caverns: spawn (0, 0) and deep transition/magma layer (0, 420).
+        {
+            let mut grid = WorldGrid::new(0);
+            let _spawn = init_world(&mut grid, WorldPreset::Caverns, 42_069);
+
+            for &(label, cx, cy) in &[
+                ("Caverns spawn (0, 0)", 0, 0),
+                ("Caverns magma (0, 420)", 0, 420),
+            ] {
+                ensure_chunks_around(&mut grid, cx, cy, 8, 6, WorldPreset::Caverns);
+                grid.wake_all();
+                for _ in 0..80 {
+                    crate::sim::step::step_simulation(&mut grid, cx, cy);
+                }
+                assert_eq!(
+                    grid.explosion_shake, 0.0,
+                    "Caverns produced spontaneous explosion shake at {label}"
+                );
+                assert!(
+                    grid.pending_explosions.is_empty(),
+                    "Caverns queued spontaneous explosions at {label}"
+                );
+            }
+        }
     }
 }

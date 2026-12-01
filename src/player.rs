@@ -117,6 +117,8 @@ pub struct Player {
     pub oxygen: f32,
     pub max_oxygen: f32,
     pub burn_timer: f32,
+    pub radiation_dose: f32,
+    pub current_rad_rate: f32,
     pub jetpack_fuel: f32,
     pub max_jetpack_fuel: f32,
     pub using_jetpack: bool,
@@ -138,6 +140,8 @@ impl Default for Player {
             oxygen: 100.0,
             max_oxygen: 100.0,
             burn_timer: 0.0,
+            radiation_dose: 0.0,
+            current_rad_rate: 0.0,
             jetpack_fuel: 1.0,
             max_jetpack_fuel: 1.0,
             using_jetpack: false,
@@ -158,6 +162,8 @@ impl Player {
         self.hp = self.max_hp;
         self.oxygen = self.max_oxygen;
         self.burn_timer = 0.0;
+        self.radiation_dose = 0.0;
+        self.current_rad_rate = 0.0;
         self.jetpack_fuel = self.max_jetpack_fuel;
         self.using_jetpack = false;
         self.grapple = GrappleHook::default();
@@ -252,6 +258,61 @@ fn sample_ground_surface(grid: &WorldGrid, player: &Player) -> (bool, bool, Opti
     (on_bouncy, on_icy, ground_mat)
 }
 
+/// Samples ambient ionizing radiation at `(cx, cy)` using a 12-ray attenuated star up to 22px
+/// (step 2px, plus center cell), attenuated by material `radiation_shielding`.
+pub fn sample_radiation_at(grid: &WorldGrid, cx: i32, cy: i32) -> f32 {
+    const RAY_DIRS: [(f32, f32); 12] = [
+        (1.0, 0.0),
+        (0.8660254, 0.5),
+        (0.5, 0.8660254),
+        (0.0, 1.0),
+        (-0.5, 0.8660254),
+        (-0.8660254, 0.5),
+        (-1.0, 0.0),
+        (-0.8660254, -0.5),
+        (-0.5, -0.8660254),
+        (0.0, -1.0),
+        (0.5, -0.8660254),
+        (0.8660254, -0.5),
+    ];
+
+    let mut total = 0.0f32;
+
+    if let Some(center) = grid.get(cx, cy) {
+        let em = center.mat.props().radiation_emission as f32;
+        if em > 0.0 {
+            total += em * 0.45;
+        }
+    }
+
+    for (dx, dy) in RAY_DIRS {
+        let mut transmittance = 1.0f32;
+        let mut dist = 2;
+        while dist <= 22 {
+            let sx = cx + (dx * dist as f32).round() as i32;
+            let sy = cy + (dy * dist as f32).round() as i32;
+            let Some(cell) = grid.get(sx, sy) else {
+                break;
+            };
+            let props = cell.mat.props();
+            if props.radiation_emission > 0 {
+                let falloff = 1.0 / (1.0 + dist as f32 * 0.18);
+                total += (props.radiation_emission as f32) * 0.12 * transmittance * falloff;
+            }
+            if props.radiation_shielding > 0 {
+                transmittance *=
+                    (1.0 - (props.radiation_shielding as f32 / 100.0) * 0.55).max(0.0);
+                if transmittance < 0.01 {
+                    break;
+                }
+            }
+            dist += 2;
+        }
+    }
+
+    total.clamp(0.0, 100.0)
+}
+
 #[derive(Default)]
 struct EnvContacts {
     in_viscous: bool,
@@ -260,6 +321,7 @@ struct EnvContacts {
     touching_lava: bool,
     touching_acid: bool,
     touching_plasma: bool,
+    touching_chlorine: bool,
     head_submerged: bool,
 }
 
@@ -299,6 +361,11 @@ fn sample_environment(grid: &WorldGrid, player: &Player) -> EnvContacts {
                 }
                 MaterialId::Acid => {
                     env.touching_acid = true;
+                }
+                MaterialId::Chlorine => {
+                    if inside_body {
+                        env.touching_chlorine = true;
+                    }
                 }
                 _ => {}
             }
@@ -547,6 +614,20 @@ pub fn update_player(
         player.oxygen = (player.oxygen + 42.0 * dt).min(player.max_oxygen);
     }
 
+    // --- Geiger Sensor & Radiation Dose ---
+    {
+        let center = player.center();
+        let px = center.x.floor() as i32;
+        let py = center.y.floor() as i32;
+        let rate = sample_radiation_at(&grid, px, py);
+        player.current_rad_rate = rate;
+        if rate > 8.0 {
+            player.radiation_dose = (player.radiation_dose + (rate - 8.0) * 0.35 * dt).min(100.0);
+        } else {
+            player.radiation_dose = (player.radiation_dose - 6.0 * dt).max(0.0);
+        }
+    }
+
     // Survival HP damage & death
     if state.game_mode == GameMode::Survival {
         let mut dps = 0.0f32;
@@ -559,11 +640,38 @@ pub fn update_player(
         if env.touching_plasma {
             dps += 55.0;
         }
+        if env.touching_chlorine {
+            dps += 14.0;
+        }
         if player.burn_timer > 0.0 {
             dps += 8.0;
         }
         if env.head_submerged && player.oxygen <= 0.0 {
             dps += 14.0;
+        }
+        if player.radiation_dose > 25.0 {
+            dps += (player.radiation_dose - 25.0) * 0.18;
+            if grid.rand_chance(1, 5) {
+                let (min_x, max_x, min_y, max_y) = player.bounds();
+                let life = rand_range(&mut grid, 0.18, 0.38);
+                particles.spawn(VisualParticle {
+                    pos: Vec2::new(
+                        rand_range(&mut grid, min_x as f32 - 1.0, max_x as f32 + 2.0),
+                        rand_range(&mut grid, min_y as f32 - 1.0, max_y as f32 + 1.0),
+                    ),
+                    vel: Vec2::new(
+                        rand_range(&mut grid, -14.0, 14.0),
+                        rand_range(&mut grid, -26.0, -6.0),
+                    ),
+                    color: [130, 255, 110],
+                    end_color: [30, 160, 45],
+                    life,
+                    max_life: life,
+                    gravity: -12.0,
+                    size: 1,
+                    emissive: true,
+                });
+            }
         }
         if dps > 0.0 {
             player.hp = (player.hp - dps * dt).max(0.0);

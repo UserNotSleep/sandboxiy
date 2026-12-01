@@ -37,10 +37,10 @@ pub enum BrushMode {
     Heat,
     Freeze,
     Bomb,
-    /// Sucks loose powders, liquids & gases toward the cursor!
     Vacuum,
-    /// Swirling gravity-well mini-tornado that flings nearby matter!
     Vortex,
+    /// Fires a focused beam of fast Neutrons for interactive nuclear & mutation experiments!
+    NeutronBeam,
 }
 
 impl BrushMode {
@@ -54,6 +54,30 @@ impl BrushMode {
             BrushMode::Bomb => "Бомба",
             BrushMode::Vacuum => "Пылесос",
             BrushMode::Vortex => "Вихрь",
+            BrushMode::NeutronBeam => "Нейтроны",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InventoryTab {
+    Materials,
+    Crafting,
+    World,
+}
+
+impl InventoryTab {
+    pub const ALL: [InventoryTab; 3] = [
+        InventoryTab::Materials,
+        InventoryTab::Crafting,
+        InventoryTab::World,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            InventoryTab::Materials => "Материалы",
+            InventoryTab::Crafting => "Крафт",
+            InventoryTab::World => "Мир и Схемы",
         }
     }
 }
@@ -75,9 +99,7 @@ impl CameraMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameMode {
-    /// Infinite materials, invincible, pure sandbox freedom.
     Creative,
-    /// Digging collects pixels into backpack, placing spends them, HP/O2/hazards active!
     Survival,
 }
 
@@ -167,6 +189,124 @@ impl DayCycleMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlueprintKind {
+    None,
+    SteamTurbine,
+    BlastFurnace,
+    ElectricMotor,
+    BioLab,
+    NuclearReactor,
+}
+
+impl BlueprintKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            BlueprintKind::None => "Нет",
+            BlueprintKind::SteamTurbine => "Турбина",
+            BlueprintKind::BlastFurnace => "Печь",
+            BlueprintKind::ElectricMotor => "Мотор",
+            BlueprintKind::BioLab => "Биолаб",
+            BlueprintKind::NuclearReactor => "Реактор",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            BlueprintKind::None => BlueprintKind::SteamTurbine,
+            BlueprintKind::SteamTurbine => BlueprintKind::BlastFurnace,
+            BlueprintKind::BlastFurnace => BlueprintKind::ElectricMotor,
+            BlueprintKind::ElectricMotor => BlueprintKind::BioLab,
+            BlueprintKind::BioLab => BlueprintKind::NuclearReactor,
+            BlueprintKind::NuclearReactor => BlueprintKind::None,
+        }
+    }
+}
+
+/// Terraria-style crafting recipe for Survival mode.
+#[derive(Debug, Clone, Copy)]
+pub struct CraftRecipe {
+    pub output: MaterialId,
+    pub output_qty: u32,
+    pub input_a: (MaterialId, u32),
+    pub input_b: Option<(MaterialId, u32)>,
+}
+
+pub const CRAFT_RECIPES: &[CraftRecipe] = &[
+    CraftRecipe {
+        output: MaterialId::Torch,
+        output_qty: 16,
+        input_a: (MaterialId::Wood, 8),
+        input_b: Some((MaterialId::Coal, 4)),
+    },
+    CraftRecipe {
+        output: MaterialId::Glass,
+        output_qty: 20,
+        input_a: (MaterialId::Sand, 20),
+        input_b: Some((MaterialId::Coal, 4)),
+    },
+    CraftRecipe {
+        output: MaterialId::Steel,
+        output_qty: 16,
+        input_a: (MaterialId::Metal, 16),
+        input_b: Some((MaterialId::Coal, 8)),
+    },
+    CraftRecipe {
+        output: MaterialId::Concrete,
+        output_qty: 24,
+        input_a: (MaterialId::Stone, 16),
+        input_b: Some((MaterialId::Sand, 12)),
+    },
+    CraftRecipe {
+        output: MaterialId::Ceramic,
+        output_qty: 20,
+        input_a: (MaterialId::Stone, 16),
+        input_b: Some((MaterialId::Dirt, 12)),
+    },
+    CraftRecipe {
+        output: MaterialId::Coil,
+        output_qty: 12,
+        input_a: (MaterialId::Copper, 12),
+        input_b: Some((MaterialId::Metal, 6)),
+    },
+    CraftRecipe {
+        output: MaterialId::Bearing,
+        output_qty: 8,
+        input_a: (MaterialId::Steel, 10),
+        input_b: Some((MaterialId::Metal, 8)),
+    },
+    CraftRecipe {
+        output: MaterialId::Battery,
+        output_qty: 8,
+        input_a: (MaterialId::Copper, 12),
+        input_b: Some((MaterialId::Acid, 8)),
+    },
+    CraftRecipe {
+        output: MaterialId::Heater,
+        output_qty: 8,
+        input_a: (MaterialId::Copper, 12),
+        input_b: Some((MaterialId::Ceramic, 8)),
+    },
+    CraftRecipe {
+        output: MaterialId::Tnt,
+        output_qty: 10,
+        input_a: (MaterialId::Gunpowder, 12),
+        input_b: Some((MaterialId::Wood, 8)),
+    },
+    CraftRecipe {
+        output: MaterialId::ControlRod,
+        output_qty: 12,
+        input_a: (MaterialId::Lead, 12),
+        input_b: Some((MaterialId::Graphite, 8)),
+    },
+    CraftRecipe {
+        output: MaterialId::Graphite,
+        output_qty: 16,
+        input_a: (MaterialId::Coal, 16),
+        input_b: None,
+    },
+];
+
 /// Player backpack inventory & treasure score for Survival mode.
 #[derive(Resource)]
 pub struct Inventory {
@@ -178,11 +318,13 @@ pub struct Inventory {
 impl Default for Inventory {
     fn default() -> Self {
         let mut counts = [0u32; MATERIAL_COUNT];
-        // Starter kit for Survival mode!
-        counts[MaterialId::Torch as usize] = 40;
+        counts[MaterialId::Torch as usize] = 48;
         counts[MaterialId::Wood as usize] = 250;
+        counts[MaterialId::Stone as usize] = 200;
         counts[MaterialId::Sand as usize] = 150;
         counts[MaterialId::Water as usize] = 150;
+        counts[MaterialId::Copper as usize] = 80;
+        counts[MaterialId::Lead as usize] = 60;
         counts[MaterialId::Bouncy as usize] = 60;
         counts[MaterialId::Tnt as usize] = 40;
         Self {
@@ -220,39 +362,34 @@ impl Inventory {
     }
 
     #[inline]
+    pub fn can_craft(&self, recipe: &CraftRecipe) -> bool {
+        if self.get(recipe.input_a.0) < recipe.input_a.1 {
+            return false;
+        }
+        if let Some((mat_b, qty_b)) = recipe.input_b {
+            if self.get(mat_b) < qty_b {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn craft(&mut self, recipe: &CraftRecipe) -> bool {
+        if !self.can_craft(recipe) {
+            return false;
+        }
+        self.counts[recipe.input_a.0 as usize] -= recipe.input_a.1;
+        if let Some((mat_b, qty_b)) = recipe.input_b {
+            self.counts[mat_b as usize] -= qty_b;
+        }
+        self.counts[recipe.output as usize] =
+            self.counts[recipe.output as usize].saturating_add(recipe.output_qty);
+        true
+    }
+
+    #[inline]
     pub fn get(&self, mat: MaterialId) -> u32 {
         self.counts[mat as usize]
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlueprintKind {
-    None,
-    SteamTurbine,
-    BlastFurnace,
-    ElectricMotor,
-    BioLab,
-}
-
-impl BlueprintKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            BlueprintKind::None => "Нет",
-            BlueprintKind::SteamTurbine => "Турбина",
-            BlueprintKind::BlastFurnace => "Печь",
-            BlueprintKind::ElectricMotor => "Мотор",
-            BlueprintKind::BioLab => "Биолаб",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            BlueprintKind::None => BlueprintKind::SteamTurbine,
-            BlueprintKind::SteamTurbine => BlueprintKind::BlastFurnace,
-            BlueprintKind::BlastFurnace => BlueprintKind::ElectricMotor,
-            BlueprintKind::ElectricMotor => BlueprintKind::BioLab,
-            BlueprintKind::BioLab => BlueprintKind::None,
-        }
     }
 }
 
@@ -271,19 +408,19 @@ pub struct SandboxState {
     pub step_once: bool,
     pub sim_speed: u8,
     pub lighting_enabled: bool,
-    /// Infrared thermal camera overlay (`V` key or HUD toggle).
     pub thermal_vision: bool,
-    /// Ready-to-stamp working contraption blueprint.
+    pub radiation_vision: bool,
+    pub inventory_open: bool,
+    pub inventory_tab: InventoryTab,
+    pub active_hotbar_slot: usize,
     pub active_blueprint: BlueprintKind,
     pub day_cycle_mode: DayCycleMode,
     pub time_of_day: f32,
     pub show_help: bool,
     pub last_paint_pos: Option<IVec2>,
     pub line_anchor: Option<IVec2>,
-    pub hotbar: [MaterialId; 9],
-    /// Current biome name at camera/player position.
+    pub hotbar: [MaterialId; 10],
     pub current_biome: &'static str,
-    /// Current depth in meters relative to sea level (`y = 40`).
     pub current_depth: i32,
 }
 
@@ -304,6 +441,10 @@ impl Default for SandboxState {
             sim_speed: 1,
             lighting_enabled: true,
             thermal_vision: false,
+            radiation_vision: false,
+            inventory_open: false,
+            inventory_tab: InventoryTab::Materials,
+            active_hotbar_slot: 0,
             active_blueprint: BlueprintKind::None,
             day_cycle_mode: DayCycleMode::Auto,
             time_of_day: 0.24,
@@ -314,10 +455,11 @@ impl Default for SandboxState {
                 MaterialId::Sand,
                 MaterialId::Water,
                 MaterialId::Stone,
-                MaterialId::Firework,
-                MaterialId::Thermite,
-                MaterialId::Lava,
-                MaterialId::Bouncy,
+                MaterialId::Copper,
+                MaterialId::Torch,
+                MaterialId::Uranium,
+                MaterialId::Lead,
+                MaterialId::Bearing,
                 MaterialId::Tnt,
                 MaterialId::Cloner,
             ],
@@ -337,6 +479,7 @@ pub struct HoveredPixelInfo {
     pub world_pos: Option<IVec2>,
     pub material: Option<MaterialId>,
     pub temp: i16,
+    pub radiation: f32,
 }
 
 #[derive(Resource, Default)]

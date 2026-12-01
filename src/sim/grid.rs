@@ -14,7 +14,7 @@ pub const CHUNK_SIZE_I32: i32 = CHUNK_SIZE as i32;
 pub const CHUNK_AREA: usize = CHUNK_SIZE * CHUNK_SIZE;
 
 /// Active simulation half-extents in chunks around the camera/player.
-pub const SIM_RADIUS_X: i32 = 6;
+pub const SIM_RADIUS_X: i32 = 5;
 pub const SIM_RADIUS_Y: i32 = 4;
 
 pub const FLAG_FREE_FALL: u8 = 1 << 0;

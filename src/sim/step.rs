@@ -1,9 +1,11 @@
 //! Falling-sand cellular automata simulation stepper (powders, liquids, gases, solids)
 //! operating on the infinite streaming chunked `WorldGrid`.
 
+use rayon::prelude::*;
+
 use super::grid::{
-    world_to_chunk, Cell, WorldGrid, CHUNK_SIZE, CHUNK_SIZE_I32, FLAG_FREE_FALL, SIM_RADIUS_X,
-    SIM_RADIUS_Y,
+    world_to_chunk, Cell, Chunk, WorldGrid, CHUNK_SIZE, CHUNK_SIZE_I32, FLAG_FREE_FALL,
+    SIM_RADIUS_X, SIM_RADIUS_Y,
 };
 use super::material::{MaterialId, Phase};
 use super::reactions;
@@ -20,7 +22,7 @@ pub fn step_simulation(grid: &mut WorldGrid, center_x: i32, center_y: i32) {
     grid.tick = grid.tick.wrapping_add(1);
     reactions::process_explosions(grid);
 
-    // Real per-pixel thermal conduction pass on active chunks only.
+    // Real per-pixel multi-threaded thermal conduction pass on active chunks.
     step_thermal_diffusion(grid, min_cx, max_cx, min_cy, max_cy);
 
     let tick_bit = grid.tick_stamp();
@@ -147,6 +149,26 @@ fn maintain_thermal_source(c: &mut Cell) {
                 c.temp = -170;
             }
         }
+        MaterialId::Uranium => {
+            if c.temp < 48 {
+                c.temp = 48;
+            }
+        }
+        MaterialId::Plutonium => {
+            if c.temp < 75 {
+                c.temp = 75;
+            }
+        }
+        MaterialId::Radium => {
+            if c.temp < 40 {
+                c.temp = 40;
+            }
+        }
+        MaterialId::NuclearWaste => {
+            if c.temp < 85 {
+                c.temp = 85;
+            }
+        }
         MaterialId::Air => {
             let d = 20 - c.temp as i32;
             if d.abs() >= 2 {
@@ -183,9 +205,9 @@ fn exchange_heat_world(grid: &mut WorldGrid, x1: i32, y1: i32, x2: i32, y2: i32)
     }
 }
 
-/// Fast integer-only 4-connected thermal diffusion pass on active chunks in the simulation window.
-/// Exchanges heat between each cell and its RIGHT `(wx + 1, wy)` and BOTTOM `(wx, wy + 1)`
-/// neighbors so every pair is processed once with zero duplication.
+/// Multi-threaded integer-only 4-connected thermal diffusion pass on active chunks in the
+/// simulation window. Interior chunk heat exchange runs in parallel via `rayon`, followed by
+/// sequential neighbor wake propagation and cross-chunk right/bottom boundary exchange.
 fn step_thermal_diffusion(
     grid: &mut WorldGrid,
     min_cx: i32,
@@ -193,19 +215,25 @@ fn step_thermal_diffusion(
     min_cy: i32,
     max_cy: i32,
 ) {
-    for cy in min_cy..=max_cy {
-        for cx in min_cx..=max_cx {
-            if !grid.is_chunk_active(cx, cy) {
-                continue;
-            }
+    let wakes: Vec<(i32, i32, bool, bool, bool, bool)> = {
+        let mut active_chunks: Vec<((i32, i32), &mut Chunk)> = grid
+            .chunks
+            .iter_mut()
+            .filter(|(&(cx, cy), ch)| {
+                ch.active && cx >= min_cx && cx <= max_cx && cy >= min_cy && cy <= max_cy
+            })
+            .map(|(&coord, ch)| (coord, ch))
+            .collect();
 
-            let mut wake_l = false;
-            let mut wake_r = false;
-            let mut wake_t = false;
-            let mut wake_b = false;
-
-            if let Some(ch) = grid.chunks.get_mut(&(cx, cy)) {
+        active_chunks
+            .par_iter_mut()
+            .map(|&mut ((cx, cy), ref mut ch)| {
+                let mut wake_l = false;
+                let mut wake_r = false;
+                let mut wake_t = false;
+                let mut wake_b = false;
                 let mut woke_self = false;
+
                 for ly in 0..CHUNK_SIZE {
                     let row = ly * CHUNK_SIZE;
                     let near_t = ly <= 2;
@@ -244,25 +272,37 @@ fn step_thermal_diffusion(
                         }
                     }
                 }
+
                 if woke_self {
                     ch.active_next = true;
                 }
-            }
 
-            if wake_l {
-                grid.wake_chunk(cx - 1, cy);
-            }
-            if wake_r {
-                grid.wake_chunk(cx + 1, cy);
-            }
-            if wake_t {
-                grid.wake_chunk(cx, cy - 1);
-            }
-            if wake_b {
-                grid.wake_chunk(cx, cy + 1);
-            }
+                (cx, cy, wake_l, wake_r, wake_t, wake_b)
+            })
+            .collect()
+    };
 
-            // Cross-chunk right boundary (lx == CHUNK_SIZE - 1) and bottom boundary (ly == CHUNK_SIZE - 1).
+    for (cx, cy, wake_l, wake_r, wake_t, wake_b) in wakes {
+        if wake_l {
+            grid.wake_chunk(cx - 1, cy);
+        }
+        if wake_r {
+            grid.wake_chunk(cx + 1, cy);
+        }
+        if wake_t {
+            grid.wake_chunk(cx, cy - 1);
+        }
+        if wake_b {
+            grid.wake_chunk(cx, cy + 1);
+        }
+    }
+
+    // Cross-chunk right boundary (lx == CHUNK_SIZE - 1) and bottom boundary (ly == CHUNK_SIZE - 1).
+    for cy in min_cy..=max_cy {
+        for cx in min_cx..=max_cx {
+            if !grid.is_chunk_active(cx, cy) {
+                continue;
+            }
             let x_start = cx * CHUNK_SIZE_I32;
             let y_start = cy * CHUNK_SIZE_I32;
             let right_x = x_start + CHUNK_SIZE_I32 - 1;
@@ -302,7 +342,20 @@ fn can_liquid_displace(self_density: i16, target: Cell) -> bool {
 fn can_gas_displace(self_density: i16, target: Cell) -> bool {
     match target.mat.props().phase {
         Phase::Empty => true,
-        Phase::Gas => target.mat.props().density > self_density,
+        Phase::Gas => {
+            target.mat != MaterialId::Neutron && target.mat.props().density > self_density
+        }
+        Phase::Solid | Phase::Powder | Phase::Liquid => false,
+    }
+}
+
+#[inline]
+fn can_heavy_gas_displace(self_density: i16, target: Cell) -> bool {
+    match target.mat.props().phase {
+        Phase::Empty => true,
+        Phase::Gas => {
+            target.mat != MaterialId::Neutron && target.mat.props().density < self_density
+        }
         Phase::Solid | Phase::Powder | Phase::Liquid => false,
     }
 }
@@ -638,8 +691,11 @@ fn step_gas(grid: &mut WorldGrid, x: i32, y: i32, mut cell: Cell, _tick_bit: u8)
         MaterialId::Fire => {
             let decay = 1 + (grid.rand_u8() as u16 & 1);
             if cell.life <= decay {
-                let remnant = if grid.rand_chance(1, 3) {
+                let r = grid.rand_u8();
+                let remnant = if r < 60 {
                     MaterialId::Smoke
+                } else if r < 110 {
+                    MaterialId::Co2
                 } else {
                     MaterialId::Air
                 };
@@ -689,6 +745,28 @@ fn step_gas(grid: &mut WorldGrid, x: i32, y: i32, mut cell: Cell, _tick_bit: u8)
             }
             cell.life -= 1;
         }
+        MaterialId::Neutron => {
+            if cell.vx == 0 && cell.vy == 0 && cell.life == 0 {
+                cell.life = 45 + (grid.rand_u8() as u16 % 36);
+                let mut vx = (grid.rand_u8() % 5) as i8 - 2;
+                let vy = (grid.rand_u8() % 5) as i8 - 2;
+                if vx == 0 && vy == 0 {
+                    vx = 1;
+                }
+                cell.vx = vx;
+                cell.vy = vy;
+                if let Some(c) = grid.get_mut(x, y) {
+                    c.life = cell.life;
+                    c.vx = cell.vx;
+                    c.vy = cell.vy;
+                }
+            }
+            if cell.life <= 1 {
+                grid.set_mat(x, y, MaterialId::Air);
+                return;
+            }
+            cell.life -= 1;
+        }
         MaterialId::Bubble => {
             if cell.life <= 1 {
                 grid.set_mat(x, y, MaterialId::Air);
@@ -703,8 +781,14 @@ fn step_gas(grid: &mut WorldGrid, x: i32, y: i32, mut cell: Cell, _tick_bit: u8)
                 }
             }
         }
-        MaterialId::Plasma | MaterialId::Methane | MaterialId::Hydrogen | MaterialId::Oxygen => {
-            // Plasma lifetime is managed in react_plasma; Methane, Hydrogen & Oxygen are persistent.
+        MaterialId::Plasma
+        | MaterialId::Methane
+        | MaterialId::Hydrogen
+        | MaterialId::Oxygen
+        | MaterialId::Nitrogen
+        | MaterialId::Co2
+        | MaterialId::Chlorine => {
+            // Plasma lifetime is managed in react_plasma; atmospheric/fuel gases are persistent.
         }
         _ => {}
     }
@@ -718,9 +802,72 @@ fn step_gas(grid: &mut WorldGrid, x: i32, y: i32, mut cell: Cell, _tick_bit: u8)
     // Keep decaying gases awake until they dissipate/condense.
     if !matches!(
         mat,
-        MaterialId::Methane | MaterialId::Hydrogen | MaterialId::Oxygen
+        MaterialId::Methane
+            | MaterialId::Hydrogen
+            | MaterialId::Oxygen
+            | MaterialId::Nitrogen
+            | MaterialId::Co2
+            | MaterialId::Chlorine
     ) {
         grid.wake_pixel(x, y);
+    }
+
+    // 1b. Neutron: fast ballistic straight-line motion through Air, Water, HeavyWater, Glass, Steam, gases.
+    if mat == MaterialId::Neutron {
+        let vx = cell.vx as i32;
+        let vy = cell.vy as i32;
+        let steps = vx.abs().max(vy.abs()).clamp(1, 2);
+        let mut cx = x;
+        let mut cy = y;
+        for step in 1..=steps {
+            let nx = x + (vx * step) / steps;
+            let ny = y + (vy * step) / steps;
+            if nx == cx && ny == cy {
+                continue;
+            }
+            let Some(target) = grid.get(nx, ny) else {
+                grid.set_mat(cx, cy, MaterialId::Air);
+                return;
+            };
+            if target.mat == MaterialId::Glass {
+                // Pass straight through Glass without deforming solid glass walls when possible.
+                let jx = nx + vx.signum();
+                let jy = ny + vy.signum();
+                if let Some(beyond) = grid.get(jx, jy) {
+                    if matches!(
+                        beyond.mat,
+                        MaterialId::Air | MaterialId::Water | MaterialId::HeavyWater | MaterialId::Steam
+                    ) || (beyond.mat.is_gas() && beyond.mat != MaterialId::Neutron)
+                    {
+                        grid.swap(cx, cy, jx, jy);
+                        cx = jx;
+                        cy = jy;
+                        continue;
+                    }
+                }
+            }
+            let passable = matches!(
+                target.mat,
+                MaterialId::Air
+                    | MaterialId::Water
+                    | MaterialId::HeavyWater
+                    | MaterialId::Glass
+                    | MaterialId::Steam
+            ) || (target.mat.is_gas() && target.mat != MaterialId::Neutron);
+            if passable {
+                grid.swap(cx, cy, nx, ny);
+                cx = nx;
+                cy = ny;
+            } else {
+                if let Some(c) = grid.get_mut(cx, cy) {
+                    c.vx = -c.vx;
+                    c.vy = -c.vy;
+                }
+                grid.wake_pixel(cx, cy);
+                break;
+            }
+        }
+        return;
     }
 
     // 2. Spark & Plasma arc rapidly in erratic directions through Air.
@@ -764,9 +911,51 @@ fn step_gas(grid: &mut WorldGrid, x: i32, y: i32, mut cell: Cell, _tick_bit: u8)
         return;
     }
 
-    // 4. Buoyant upward rise with organic turbulence.
+    // 4. Buoyancy: heavy gases (density > 0, e.g. CO2, Chlorine) SINK and pool along floors;
+    //    light gases (density <= 0) rise upward with organic turbulence.
     let self_density = props.density;
     let first_dir = if grid.rand_bool() { -1 } else { 1 };
+
+    if self_density > 0 {
+        let sink_order: [(i32, i32); 3] = if grid.rand_chance(2, 3) {
+            [(0, 1), (first_dir, 1), (-first_dir, 1)]
+        } else {
+            [(first_dir, 1), (0, 1), (-first_dir, 1)]
+        };
+        for (dx, dy) in sink_order {
+            let nx = x + dx;
+            let ny = y + dy;
+            if let Some(target) = grid.get(nx, ny) {
+                if can_heavy_gas_displace(self_density, target) {
+                    grid.swap(x, y, nx, ny);
+                    return;
+                }
+            }
+        }
+
+        // Blocked below: pool and drift horizontally along floors.
+        let spread = props.dispersion.max(1) as i32;
+        for dir in [first_dir, -first_dir] {
+            let mut best_x = x;
+            for step in 1..=spread {
+                let nx = x + dir * step;
+                if let Some(side) = grid.get(nx, y) {
+                    if can_heavy_gas_displace(self_density, side) {
+                        best_x = nx;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if best_x != x {
+                grid.swap(x, y, best_x, y);
+                return;
+            }
+        }
+        return;
+    }
 
     // Hydrogen is ultra-light and can rise 2px per tick when unobstructed.
     if mat == MaterialId::Hydrogen {
@@ -822,7 +1011,7 @@ fn step_gas(grid: &mut WorldGrid, x: i32, y: i32, mut cell: Cell, _tick_bit: u8)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::grid::{Chunk, FLAG_BURNING};
+    use crate::sim::grid::FLAG_BURNING;
 
     /// Create a test `WorldGrid` with empty chunks pre-allocated in `[-2..=4, -2..=4]`
     /// so particles can fall, rise, and explode freely across chunk boundaries.
@@ -1530,6 +1719,10 @@ mod tests {
         place(&mut grid, 71, 100, MaterialId::Heater);
 
         // Circuit B (y = 120): Battery -> Copper -> HEATED Silicon (via Torch below) -> Copper -> Heater.
+        // Ceramic baffle at y = 110 keeps rising Torch flames from warming Circuit A above!
+        for x in 58..=74 {
+            place(&mut grid, x, 110, MaterialId::Ceramic);
+        }
         place(&mut grid, 60, 120, MaterialId::Battery);
         for x in 61..=62 {
             place(&mut grid, x, 120, MaterialId::Copper);
@@ -1669,6 +1862,364 @@ mod tests {
         assert!(
             remaining_bacteria == 0,
             "all bacteria heated >= 75°C via copper plate should die from thermal sterilization (remaining {remaining_bacteria} of {initial_bacteria})"
+        );
+    }
+
+    #[test]
+    fn pyrolysis_turns_heated_sealed_wood_into_coal_and_methane() {
+        let mut grid = test_grid(3001);
+
+        // Sealed Ceramic retort (x=94..=106, y=95..=115) with no Oxygen or Fire inside.
+        for x in 94..=106 {
+            place(&mut grid, x, 95, MaterialId::Ceramic);
+            place(&mut grid, x, 115, MaterialId::Ceramic);
+        }
+        for y in 95..=115 {
+            place(&mut grid, 94, y, MaterialId::Ceramic);
+            place(&mut grid, 106, y, MaterialId::Ceramic);
+        }
+
+        // Torch firebox (520°C, well below Copper's 980°C melting point) below a 1px Copper floor.
+        for x in 95..=105 {
+            place(&mut grid, x, 113, MaterialId::Ceramic);
+            place(&mut grid, x, 112, MaterialId::Torch);
+            place(&mut grid, x, 111, MaterialId::Copper);
+        }
+
+        // Wood resting on the Copper floor inside the oxygen-free retort.
+        for x in 96..=104 {
+            place(&mut grid, x, 110, MaterialId::Wood);
+            place(&mut grid, x, 109, MaterialId::Wood);
+        }
+
+        run_ticks(&mut grid, 80);
+
+        let coal = count_material_in_rect(&grid, 95, 96, 105, 111, MaterialId::Coal);
+        let methane = count_material_in_rect(&grid, 95, 96, 105, 111, MaterialId::Methane);
+        let hydrogen = count_material_in_rect(&grid, 95, 96, 105, 111, MaterialId::Hydrogen);
+        assert!(
+            coal > 0,
+            "sealed wood heated >= 300°C without oxidizer should pyrolyze into coal (got {coal})"
+        );
+        assert!(
+            methane + hydrogen > 0,
+            "wood pyrolysis should release methane/hydrogen gas into the retort (methane={methane}, hydrogen={hydrogen})"
+        );
+    }
+
+    #[test]
+    fn hydrolysis_carbide_and_water_produces_methane_and_lime() {
+        let mut grid = test_grid(3002);
+
+        // Sealed Bedrock vessel so rising Methane is captured inside.
+        for x in 95..=115 {
+            place(&mut grid, x, 85, MaterialId::Bedrock);
+            place(&mut grid, x, 120, MaterialId::Bedrock);
+        }
+        for y in 85..=120 {
+            place(&mut grid, 95, y, MaterialId::Bedrock);
+            place(&mut grid, 115, y, MaterialId::Bedrock);
+        }
+        for x in 98..=112 {
+            place(&mut grid, x, 119, MaterialId::Carbide);
+            place(&mut grid, x, 118, MaterialId::Carbide);
+            place(&mut grid, x, 117, MaterialId::Water);
+            place(&mut grid, x, 116, MaterialId::Water);
+        }
+
+        run_ticks(&mut grid, 30);
+
+        let lime = count_material_in_rect(&grid, 96, 86, 114, 119, MaterialId::Lime);
+        let methane = count_material_in_rect(&grid, 96, 86, 114, 119, MaterialId::Methane);
+        assert!(
+            lime > 0,
+            "carbide + water hydrolysis should produce lime (got {lime})"
+        );
+        assert!(
+            methane > 0,
+            "carbide + water hydrolysis should produce rising methane (got {methane})"
+        );
+    }
+
+    #[test]
+    fn limestone_calcination_produces_lime_and_co2() {
+        let mut grid = test_grid(3003);
+
+        // Sealed Ceramic kiln heated by Lava underneath a Steel hearth.
+        for x in 94..=106 {
+            place(&mut grid, x, 95, MaterialId::Ceramic);
+            place(&mut grid, x, 115, MaterialId::Ceramic);
+        }
+        for y in 95..=115 {
+            place(&mut grid, 94, y, MaterialId::Ceramic);
+            place(&mut grid, 106, y, MaterialId::Ceramic);
+        }
+        for x in 95..=105 {
+            for y in 112..=114 {
+                place(&mut grid, x, y, MaterialId::Lava);
+            }
+            place(&mut grid, x, 111, MaterialId::Steel);
+        }
+        for x in 96..=104 {
+            place(&mut grid, x, 110, MaterialId::Limestone);
+        }
+
+        run_ticks(&mut grid, 80);
+
+        let lime = count_material_in_rect(&grid, 95, 96, 105, 110, MaterialId::Lime);
+        let co2 = count_material_in_rect(&grid, 95, 96, 105, 110, MaterialId::Co2);
+        assert!(
+            lime > 0,
+            "limestone heated >= 800°C should calcine into lime (got {lime})"
+        );
+        assert!(
+            co2 > 0,
+            "limestone calcination should emit CO2 (got {co2})"
+        );
+    }
+
+    #[test]
+    fn co2_sinks_and_extinguishes_fire() {
+        let mut grid = test_grid(3004);
+
+        // Tank A: CO2 released near the top sinks and pools along the floor.
+        for x in 95..=115 {
+            place(&mut grid, x, 120, MaterialId::Stone);
+        }
+        for y in 90..=120 {
+            place(&mut grid, 95, y, MaterialId::Stone);
+            place(&mut grid, 115, y, MaterialId::Stone);
+        }
+        for x in 100..=110 {
+            for y in 94..=96 {
+                place(&mut grid, x, y, MaterialId::Co2);
+            }
+        }
+
+        // Tank B: Blanket of CO2 dropped over Fire extinguishes it.
+        for x in 125..=145 {
+            place(&mut grid, x, 120, MaterialId::Stone);
+        }
+        for y in 95..=120 {
+            place(&mut grid, 125, y, MaterialId::Stone);
+            place(&mut grid, 145, y, MaterialId::Stone);
+        }
+        for x in 128..=142 {
+            place(&mut grid, x, 119, MaterialId::Fire);
+            for y in 114..=118 {
+                place(&mut grid, x, y, MaterialId::Co2);
+            }
+        }
+
+        run_ticks(&mut grid, 50);
+
+        let co2_at_bottom = count_material_in_rect(&grid, 96, 112, 114, 119, MaterialId::Co2);
+        assert!(
+            co2_at_bottom > 10,
+            "heavy CO2 gas should sink and pool along the tank floor (got {co2_at_bottom})"
+        );
+
+        let remaining_fire = count_material_in_rect(&grid, 126, 95, 144, 119, MaterialId::Fire);
+        assert_eq!(
+            remaining_fire, 0,
+            "CO2 blanket should extinguish all fire (remaining {remaining_fire})"
+        );
+    }
+
+    #[test]
+    fn lead_melts_at_327c_and_solidifies_when_cooled() {
+        let mut grid = test_grid(3005);
+
+        // Crucible A: Lead heated over Steel + Lava melts into LiquidLead (>= 327°C).
+        for x in 94..=106 {
+            place(&mut grid, x, 115, MaterialId::Ceramic);
+        }
+        for y in 100..=115 {
+            place(&mut grid, 94, y, MaterialId::Ceramic);
+            place(&mut grid, 106, y, MaterialId::Ceramic);
+        }
+        for x in 95..=105 {
+            for y in 112..=114 {
+                place(&mut grid, x, y, MaterialId::Lava);
+            }
+            place(&mut grid, x, 111, MaterialId::Steel);
+        }
+        for x in 96..=104 {
+            place(&mut grid, x, 110, MaterialId::Lead);
+            place(&mut grid, x, 109, MaterialId::Lead);
+        }
+
+        // Crucible B: LiquidLead resting on Permafrost cools and solidifies into Lead (<= 300°C).
+        for x in 120..=132 {
+            place(&mut grid, x, 113, MaterialId::Ceramic);
+        }
+        for y in 100..=113 {
+            place(&mut grid, 120, y, MaterialId::Ceramic);
+            place(&mut grid, 132, y, MaterialId::Ceramic);
+        }
+        for x in 121..=131 {
+            place(&mut grid, x, 112, MaterialId::Permafrost);
+            place(&mut grid, x, 111, MaterialId::Permafrost);
+        }
+        for x in 122..=130 {
+            place(&mut grid, x, 110, MaterialId::LiquidLead);
+            place(&mut grid, x, 109, MaterialId::LiquidLead);
+        }
+
+        run_ticks(&mut grid, 60);
+
+        let melted = count_material_in_rect(&grid, 95, 100, 105, 110, MaterialId::LiquidLead);
+        assert!(
+            melted > 0,
+            "lead heated >= 327°C should melt into liquid lead (got {melted})"
+        );
+
+        let solidified = count_material_in_rect(&grid, 121, 100, 131, 110, MaterialId::Lead);
+        let remaining_liquid =
+            count_material_in_rect(&grid, 121, 100, 131, 110, MaterialId::LiquidLead);
+        assert!(
+            solidified > 0 && remaining_liquid == 0,
+            "liquid lead cooled <= 300°C should solidify into lead (solid={solidified}, liquid={remaining_liquid})"
+        );
+    }
+
+    #[test]
+    fn nuclear_fission_heats_plutonium_and_control_rod_absorbs_neutrons() {
+        let mut grid = test_grid(3006);
+
+        // Part A: Plutonium core with Graphite moderator and incoming Neutrons heats up via fission.
+        for x in 98..=104 {
+            for y in 102..=106 {
+                place(&mut grid, x, y, MaterialId::Plutonium);
+            }
+        }
+        for y in 102..=106 {
+            place(&mut grid, 96, y, MaterialId::Graphite);
+            place(&mut grid, 106, y, MaterialId::Graphite);
+        }
+        for y in 102..=106 {
+            let var = grid.rand_u8();
+            let mut n = Cell::new(MaterialId::Neutron, var);
+            n.life = 60;
+            n.vx = 1;
+            n.vy = 0;
+            grid.set_or_create(97, y, n);
+        }
+
+        // Part B: Vertical ControlRod wall at x=140 absorbs incoming fast Neutrons and warms up.
+        for y in 95..=115 {
+            place(&mut grid, 140, y, MaterialId::ControlRod);
+            place(&mut grid, 141, y, MaterialId::ControlRod);
+        }
+        for y in 100..=110 {
+            let var = grid.rand_u8();
+            let mut n = Cell::new(MaterialId::Neutron, var);
+            n.life = 60;
+            n.vx = 2;
+            n.vy = 0;
+            grid.set_or_create(137, y, n);
+        }
+
+        run_ticks(&mut grid, 30);
+
+        let mut max_pu_temp = i16::MIN;
+        for y in 102..=106 {
+            for x in 98..=104 {
+                if let Some(c) = grid.get(x, y) {
+                    if c.mat == MaterialId::Plutonium {
+                        max_pu_temp = max_pu_temp.max(c.temp);
+                    }
+                }
+            }
+        }
+        assert!(
+            max_pu_temp > 200 || grid.explosion_shake > 0.0,
+            "nuclear fission should dramatically heat plutonium or trigger a supercritical blast (max_pu_temp={max_pu_temp}°C, shake={})",
+            grid.explosion_shake
+        );
+
+        let leaked_neutrons =
+            count_material_in_rect(&grid, 142, 95, 165, 115, MaterialId::Neutron);
+        assert_eq!(
+            leaked_neutrons, 0,
+            "control rod wall should absorb all incoming neutrons (leaked {leaked_neutrons})"
+        );
+
+        let mut max_rod_temp = i16::MIN;
+        for y in 95..=115 {
+            if let Some(c) = grid.get(140, y) {
+                max_rod_temp = max_rod_temp.max(c.temp);
+            }
+        }
+        assert!(
+            max_rod_temp > 20,
+            "absorbing neutrons should warm the control rod above 20°C (max_rod_temp={max_rod_temp}°C)"
+        );
+    }
+
+    #[test]
+    fn radiation_mutates_plant_into_mutant() {
+        let mut grid = test_grid(3007);
+
+        // Place a patch of Plant and fire Neutrons at it + place adjacent Uranium.
+        for x in 100..=106 {
+            for y in 100..=106 {
+                place(&mut grid, x, y, MaterialId::Plant);
+            }
+        }
+        for y in 101..=105 {
+            let var = grid.rand_u8();
+            let mut n = Cell::new(MaterialId::Neutron, var);
+            n.life = 40;
+            n.vx = 1;
+            n.vy = 0;
+            grid.set_or_create(98, y, n);
+        }
+        place(&mut grid, 107, 103, MaterialId::Uranium);
+
+        run_ticks(&mut grid, 25);
+
+        let mutants = count_material_in_rect(&grid, 95, 95, 112, 112, MaterialId::Mutant);
+        assert!(
+            mutants > 0,
+            "ionizing radiation / neutrons should mutate Plant into Mutant (got {mutants})"
+        );
+    }
+
+    #[test]
+    fn acid_on_stone_does_not_produce_explosive_methane() {
+        let mut grid = test_grid(3008);
+
+        // Sealed Glass vat containing Stone at the bottom and Acid on top.
+        for x in 94..=112 {
+            place(&mut grid, x, 90, MaterialId::Glass);
+            place(&mut grid, x, 116, MaterialId::Glass);
+        }
+        for y in 90..=116 {
+            place(&mut grid, 94, y, MaterialId::Glass);
+            place(&mut grid, 112, y, MaterialId::Glass);
+        }
+        for x in 95..=111 {
+            for y in 110..=115 {
+                place(&mut grid, x, y, MaterialId::Stone);
+            }
+            for y in 104..=109 {
+                place(&mut grid, x, y, MaterialId::Acid);
+            }
+        }
+
+        let initial_stone = count_material_in_rect(&grid, 95, 91, 111, 115, MaterialId::Stone);
+        run_ticks(&mut grid, 80);
+
+        let remaining_stone = count_material_in_rect(&grid, 95, 91, 111, 115, MaterialId::Stone);
+        let methane = count_material_in_rect(&grid, 95, 91, 111, 115, MaterialId::Methane);
+        assert!(
+            remaining_stone < initial_stone,
+            "acid should corrode stone (initial={initial_stone}, remaining={remaining_stone})"
+        );
+        assert_eq!(
+            methane, 0,
+            "acid corroding stone must NOT produce explosive methane (got {methane})"
         );
     }
 }

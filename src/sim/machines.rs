@@ -354,6 +354,7 @@ pub fn stamp_blueprint(grid: &mut WorldGrid, cx: i32, cy: i32, kind: BlueprintKi
         BlueprintKind::BlastFurnace => stamp_blast_furnace(grid, cx, cy),
         BlueprintKind::ElectricMotor => stamp_electric_motor(grid, cx, cy),
         BlueprintKind::BioLab => stamp_bio_lab(grid, cx, cy),
+        BlueprintKind::NuclearReactor => stamp_nuclear_reactor(grid, cx, cy),
     }
 }
 
@@ -489,6 +490,59 @@ fn stamp_bio_lab(grid: &mut WorldGrid, cx: i32, cy: i32) {
     fill_rect(grid, cx + 4, cy + 5, cx + 6, cy + 6, MaterialId::Honey);
 }
 
+/// 5. Working Pressurized Nuclear Reactor + Steam Turbine + Dynamo + Heater Load.
+fn stamp_nuclear_reactor(grid: &mut WorldGrid, cx: i32, cy: i32) {
+    // Clear working volume to Air.
+    fill_rect(grid, cx - 20, cy - 20, cx + 24, cy + 18, MaterialId::Air);
+
+    // 2px outer Concrete biological shield (with narrow top-right steam chimney opening).
+    fill_rect(grid, cx - 18, cy + 15, cx + 4, cy + 16, MaterialId::Concrete);
+    fill_rect(grid, cx - 18, cy - 4, cx - 17, cy + 16, MaterialId::Concrete);
+    fill_rect(grid, cx + 3, cy - 7, cx + 4, cy + 16, MaterialId::Concrete);
+    fill_rect(grid, cx - 18, cy - 4, cx - 6, cy - 3, MaterialId::Concrete);
+    fill_rect(grid, cx - 7, cy - 7, cx - 6, cy - 4, MaterialId::Concrete);
+
+    // 2px inner Lead radiation lining with narrow top-right steam chimney at x = cx - 3..=cx.
+    fill_rect(grid, cx - 16, cy + 13, cx + 2, cy + 14, MaterialId::Lead);
+    fill_rect(grid, cx - 16, cy - 2, cx - 15, cy + 14, MaterialId::Lead);
+    fill_rect(grid, cx + 1, cy - 7, cx + 2, cy + 14, MaterialId::Lead);
+    fill_rect(grid, cx - 16, cy - 2, cx - 4, cy - 1, MaterialId::Lead);
+    fill_rect(grid, cx - 5, cy - 7, cx - 4, cy - 2, MaterialId::Lead);
+
+    // Core coolant pool: HeavyWater moderator/coolant in lower core + boiling Water above,
+    // leaving 2px steam headspace (y = cy..=cy + 1) routing directly into the chimney.
+    fill_rect(grid, cx - 14, cy + 6, cx, cy + 12, MaterialId::HeavyWater);
+    fill_rect(grid, cx - 14, cy + 2, cx, cy + 5, MaterialId::Water);
+
+    // Water Cloner pixel so the reactor coolant loop never boils dry.
+    grid.set_mat(cx - 13, cy + 4, MaterialId::Cloner);
+    if let Some(cloner) = grid.get_mut(cx - 13, cy + 4) {
+        cloner.life = MaterialId::Water as u16;
+    }
+
+    // Interleaved Uranium fuel rods + Graphite moderator columns + central ControlRod damper.
+    fill_rect(grid, cx - 11, cy + 5, cx - 11, cy + 12, MaterialId::Uranium);
+    fill_rect(grid, cx - 9, cy + 4, cx - 9, cy + 12, MaterialId::Graphite);
+    fill_rect(grid, cx - 7, cy + 5, cx - 7, cy + 12, MaterialId::Uranium);
+    fill_rect(grid, cx - 5, cy + 3, cx - 5, cy + 11, MaterialId::ControlRod);
+    fill_rect(grid, cx - 3, cy + 5, cx - 3, cy + 12, MaterialId::Uranium);
+    fill_rect(grid, cx - 1, cy + 4, cx - 1, cy + 12, MaterialId::Graphite);
+
+    // 2×2 Bearing turbine hub offset right above the steam nozzle so rising Steam spins its left blades!
+    fill_rect(grid, cx + 3, cy - 13, cx + 4, cy - 12, MaterialId::Bearing);
+
+    // Adjacent Dynamo Coil generator.
+    fill_rect(grid, cx + 8, cy - 14, cx + 9, cy - 12, MaterialId::Coil);
+
+    // Rubber-insulated Copper power bus leading to the Heater load.
+    fill_rect(grid, cx + 10, cy - 14, cx + 16, cy - 14, MaterialId::Rubber);
+    fill_rect(grid, cx + 10, cy - 13, cx + 16, cy - 13, MaterialId::Copper);
+    fill_rect(grid, cx + 10, cy - 12, cx + 16, cy - 12, MaterialId::Rubber);
+
+    // Electric Heater (ТЭН) load.
+    fill_rect(grid, cx + 17, cy - 14, cx + 19, cy - 12, MaterialId::Heater);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,5 +670,70 @@ mod tests {
         assert!(has_ceramic, "SteamTurbine blueprint missing Ceramic");
         assert!(has_water, "SteamTurbine blueprint missing Water");
         assert!(has_lava, "SteamTurbine blueprint missing Lava");
+    }
+
+    #[test]
+    fn stamp_blueprint_builds_valid_nuclear_reactor() {
+        let mut grid = WorldGrid::new(321);
+        for cy in -1..=1 {
+            for cx in -1..=1 {
+                grid.chunks.insert((cx, cy), Chunk::new_empty());
+            }
+        }
+
+        stamp_blueprint(&mut grid, 0, 0, BlueprintKind::NuclearReactor);
+
+        let mut has_concrete = false;
+        let mut has_lead = false;
+        let mut has_uranium = false;
+        let mut has_graphite = false;
+        let mut has_control_rod = false;
+        let mut has_heavy_water = false;
+        let mut has_water = false;
+        let mut has_water_cloner = false;
+        let mut has_bearing = false;
+        let mut has_coil = false;
+        let mut has_copper = false;
+        let mut has_rubber = false;
+        let mut has_heater = false;
+
+        for y in -25..=25 {
+            for x in -25..=25 {
+                if let Some(cell) = grid.get(x, y) {
+                    match cell.mat {
+                        MaterialId::Concrete => has_concrete = true,
+                        MaterialId::Lead => has_lead = true,
+                        MaterialId::Uranium => has_uranium = true,
+                        MaterialId::Graphite => has_graphite = true,
+                        MaterialId::ControlRod => has_control_rod = true,
+                        MaterialId::HeavyWater => has_heavy_water = true,
+                        MaterialId::Water => has_water = true,
+                        MaterialId::Cloner if cell.life == MaterialId::Water as u16 => {
+                            has_water_cloner = true;
+                        }
+                        MaterialId::Bearing => has_bearing = true,
+                        MaterialId::Coil => has_coil = true,
+                        MaterialId::Copper => has_copper = true,
+                        MaterialId::Rubber => has_rubber = true,
+                        MaterialId::Heater => has_heater = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        assert!(has_concrete, "NuclearReactor blueprint missing Concrete shield");
+        assert!(has_lead, "NuclearReactor blueprint missing Lead lining");
+        assert!(has_uranium, "NuclearReactor blueprint missing Uranium fuel rods");
+        assert!(has_graphite, "NuclearReactor blueprint missing Graphite moderators");
+        assert!(has_control_rod, "NuclearReactor blueprint missing ControlRod damper");
+        assert!(has_heavy_water, "NuclearReactor blueprint missing HeavyWater coolant");
+        assert!(has_water, "NuclearReactor blueprint missing Water coolant");
+        assert!(has_water_cloner, "NuclearReactor blueprint missing Water Cloner");
+        assert!(has_bearing, "NuclearReactor blueprint missing Bearing turbine");
+        assert!(has_coil, "NuclearReactor blueprint missing Coil generator");
+        assert!(has_copper, "NuclearReactor blueprint missing Copper bus");
+        assert!(has_rubber, "NuclearReactor blueprint missing Rubber insulation");
+        assert!(has_heater, "NuclearReactor blueprint missing Heater load");
     }
 }

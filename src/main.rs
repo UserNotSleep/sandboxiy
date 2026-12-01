@@ -53,7 +53,7 @@ fn main() {
                     primary_window: Some(Window {
                         title: "SANDBOXIY — Бесконечная 2D-песочница".into(),
                         resolution: (1440.0_f32, 860.0_f32).into(),
-                        present_mode: bevy::window::PresentMode::AutoVsync,
+                        present_mode: bevy::window::PresentMode::AutoNoVsync,
                         ..default()
                     }),
                     ..default()
@@ -136,7 +136,7 @@ fn stream_world_chunks(
         (rig.pos.x.round() as i32, (-rig.pos.y).round() as i32)
     };
 
-    ensure_chunks_around(&mut grid, fx, fy, 7, 5, state.world_preset);
+    ensure_chunks_around(&mut grid, fx, fy, 8, 6, state.world_preset);
     state.current_biome = biome_at(fx, fy, state.world_preset, grid.seed);
     state.current_depth = (fy - 40) / 3;
 }

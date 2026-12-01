@@ -32,6 +32,33 @@ fn set_mat_with_temp(grid: &mut WorldGrid, x: i32, y: i32, mat: MaterialId, temp
     grid.set(x, y, cell);
 }
 
+/// Returns `true` if any 8-neighbor of `(x, y)` is an oxidizer (`Oxygen` or `Fire`).
+#[inline]
+fn has_oxidizer_neighbor(grid: &WorldGrid, x: i32, y: i32) -> bool {
+    DIRS8.iter().any(|&(dx, dy)| {
+        grid.get(x + dx, y + dy)
+            .is_some_and(|n| matches!(n.mat, MaterialId::Oxygen | MaterialId::Fire))
+    })
+}
+
+/// Spawn a fast ballistic `Neutron` at `(x, y)` with non-zero velocity in `-2..=2` and `life` in `45..=80`.
+#[inline]
+fn spawn_neutron(grid: &mut WorldGrid, x: i32, y: i32) {
+    let var = grid.rand_u8();
+    let mut n = Cell::new(MaterialId::Neutron, var);
+    n.life = 45 + (grid.rand_u8() as u16 % 36);
+    let mut vx = (grid.rand_u8() % 5) as i8 - 2;
+    let mut vy = (grid.rand_u8() % 5) as i8 - 2;
+    if vx == 0 && vy == 0 {
+        vx = if grid.rand_bool() { 2 } else { -2 };
+        vy = if grid.rand_bool() { 1 } else { -1 };
+    }
+    n.vx = vx;
+    n.vy = vy;
+    n.updated_tick = grid.tick_stamp();
+    grid.set(x, y, n);
+}
+
 /// Returns `true` if `cell` currently acts as a solid electrical conductor.
 ///
 /// `Silicon` is a real NTC semiconductor thermal switch: it conducts ONLY when `cell.temp >= 60°C`!
@@ -46,7 +73,13 @@ pub fn is_solid_conductor(cell: Cell) -> bool {
         | MaterialId::Battery
         | MaterialId::Heater
         | MaterialId::Coil
-        | MaterialId::Bearing => true,
+        | MaterialId::Bearing
+        | MaterialId::Uranium
+        | MaterialId::Plutonium
+        | MaterialId::Lead
+        | MaterialId::Graphite
+        | MaterialId::ControlRod
+        | MaterialId::LiquidLead => true,
         MaterialId::Silicon => cell.temp >= 60,
         _ => false,
     }
@@ -168,6 +201,8 @@ pub fn process_explosions(grid: &mut WorldGrid) {
                                 MaterialId::Smoke
                             } else if roll < 175 {
                                 MaterialId::Spark
+                            } else if power >= 215 && roll < 200 {
+                                MaterialId::NuclearWaste
                             } else {
                                 MaterialId::Air
                             }
@@ -179,6 +214,8 @@ pub fn process_explosions(grid: &mut WorldGrid) {
                             MaterialId::Ember
                         } else if roll < 185 {
                             MaterialId::Spark
+                        } else if power >= 215 && roll < 210 {
+                            MaterialId::NuclearWaste
                         } else {
                             MaterialId::Air
                         };
@@ -448,19 +485,154 @@ pub fn apply_reactions_for_cell(grid: &mut WorldGrid, x: i32, y: i32) -> bool {
         MaterialId::Ceramic => {
             // Refractory insulator: never melts up to 3000°C!
         }
-        MaterialId::Tnt | MaterialId::Gunpowder | MaterialId::Hydrogen => {
+        MaterialId::Lead => {
+            if cell.temp >= 327 {
+                set_mat_with_temp(grid, x, y, MaterialId::LiquidLead, cell.temp.max(340));
+                return true;
+            }
+        }
+        MaterialId::LiquidLead => {
+            if cell.temp <= 300 {
+                set_mat_with_temp(grid, x, y, MaterialId::Lead, cell.temp.min(290));
+                return true;
+            }
+        }
+        MaterialId::Limestone => {
+            // Thermal calcination: Limestone >= 800°C -> Lime + CO2.
+            if cell.temp >= 800 {
+                grid.wake_pixel(x, y);
+                if grid.rand_chance(1, 5) {
+                    set_mat_with_temp(grid, x, y, MaterialId::Lime, cell.temp);
+                    let start = (grid.rand_u8() as usize) % DIRS8.len();
+                    for i in 0..DIRS8.len() {
+                        let (dx, dy) = DIRS8[(start + i) % DIRS8.len()];
+                        if let Some(n) = grid.get(x + dx, y + dy) {
+                            if n.mat == MaterialId::Air {
+                                set_mat_with_temp(
+                                    grid,
+                                    x + dx,
+                                    y + dy,
+                                    MaterialId::Co2,
+                                    cell.temp.min(350),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        MaterialId::Wood => {
+            if has_oxidizer_neighbor(grid, x, y) {
+                if cell.temp >= 280 {
+                    ignite_cell(grid, x, y);
+                }
+            } else if cell.temp >= 300 {
+                // Oxygen-free pyrolysis: Wood >= 300°C -> Coal + Methane/Hydrogen.
+                grid.wake_pixel(x, y);
+                if grid.rand_chance(1, 5) {
+                    set_mat_with_temp(grid, x, y, MaterialId::Coal, cell.temp);
+                    let gas = if grid.rand_chance(3, 4) {
+                        MaterialId::Methane
+                    } else {
+                        MaterialId::Hydrogen
+                    };
+                    let mut vented = false;
+                    let start = (grid.rand_u8() as usize) % DIRS8.len();
+                    for i in 0..DIRS8.len() {
+                        let (dx, dy) = DIRS8[(start + i) % DIRS8.len()];
+                        if let Some(n) = grid.get(x + dx, y + dy) {
+                            if n.mat == MaterialId::Air {
+                                set_mat_with_temp(grid, x + dx, y + dy, gas, 120);
+                                vented = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !vented {
+                        // Bubble pyrolysis gas upward through a stack of Wood/Coal into headspace.
+                        for up in 1..=4 {
+                            if let Some(n) = grid.get(x, y - up) {
+                                if n.mat == MaterialId::Air {
+                                    set_mat_with_temp(grid, x, y - up, gas, 120);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        MaterialId::Oil | MaterialId::Rubber => {
+            if has_oxidizer_neighbor(grid, x, y) {
+                let ign_temp = if mat == MaterialId::Rubber { 420 } else { 280 };
+                if cell.temp >= ign_temp {
+                    ignite_cell(grid, x, y);
+                }
+            } else if cell.temp >= 360 {
+                // Oxygen-free thermal cracking: Oil/Rubber >= 360°C -> Coal + Methane/Hydrogen.
+                grid.wake_pixel(x, y);
+                if grid.rand_chance(1, 6) {
+                    set_mat_with_temp(grid, x, y, MaterialId::Coal, cell.temp);
+                    let gas = if grid.rand_chance(3, 4) {
+                        MaterialId::Methane
+                    } else {
+                        MaterialId::Hydrogen
+                    };
+                    let mut vented = false;
+                    let start = (grid.rand_u8() as usize) % DIRS8.len();
+                    for i in 0..DIRS8.len() {
+                        let (dx, dy) = DIRS8[(start + i) % DIRS8.len()];
+                        if let Some(n) = grid.get(x + dx, y + dy) {
+                            if n.mat == MaterialId::Air {
+                                set_mat_with_temp(grid, x + dx, y + dy, gas, 120);
+                                vented = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !vented {
+                        // Bubble pyrolysis gas upward through a stack of Wood/Coal into headspace.
+                        for up in 1..=4 {
+                            if let Some(n) = grid.get(x, y - up) {
+                                if n.mat == MaterialId::Air {
+                                    set_mat_with_temp(grid, x, y - up, gas, 120);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        MaterialId::Coal => {
+            // Charcoal only auto-ignites when an oxidizer (Oxygen/Fire) is present!
+            if cell.temp >= 380 && has_oxidizer_neighbor(grid, x, y) {
+                ignite_cell(grid, x, y);
+            }
+        }
+        MaterialId::Graphite => {
+            if cell.temp >= 900 && has_oxidizer_neighbor(grid, x, y) {
+                ignite_cell(grid, x, y);
+            }
+        }
+        MaterialId::Tnt | MaterialId::Gunpowder => {
             if cell.temp >= 240 {
+                return ignite_cell(grid, x, y);
+            }
+        }
+        MaterialId::Hydrogen | MaterialId::Methane => {
+            // Syngas needs an oxidizer (Oxygen/Fire) to auto-ignite at 240°C, or extreme >750°C!
+            if (cell.temp >= 240 && has_oxidizer_neighbor(grid, x, y)) || cell.temp >= 750 {
                 return ignite_cell(grid, x, y);
             }
         }
         MaterialId::Nitro => {
             if cell.temp >= 180 {
                 return ignite_cell(grid, x, y);
-            }
-        }
-        MaterialId::Rubber => {
-            if cell.temp >= 420 {
-                ignite_cell(grid, x, y);
             }
         }
         _ => {
@@ -487,6 +659,11 @@ pub fn apply_reactions_for_cell(grid: &mut WorldGrid, x: i32, y: i32) -> bool {
         MaterialId::Alkali => react_alkali(grid, x, y, cell),
         MaterialId::Sodium => react_sodium(grid, x, y, cell),
         MaterialId::Oxygen => react_oxygen(grid, x, y, cell),
+        MaterialId::Co2 => react_co2(grid, x, y),
+        MaterialId::Nitrogen => react_nitrogen(grid, x, y),
+        MaterialId::Chlorine => react_chlorine(grid, x, y, cell),
+        MaterialId::Carbide => react_carbide(grid, x, y, cell),
+        MaterialId::Lime => react_lime(grid, x, y, cell),
         MaterialId::Catalyst => react_catalyst(grid, x, y),
         MaterialId::Algae => react_algae(grid, x, y, cell),
         MaterialId::Bacteria => react_bacteria(grid, x, y, cell),
@@ -507,12 +684,22 @@ pub fn apply_reactions_for_cell(grid: &mut WorldGrid, x: i32, y: i32) -> bool {
         MaterialId::Spark => react_spark(grid, x, y, cell),
         MaterialId::Battery => react_battery(grid, x, y, cell),
         MaterialId::Heater => react_heater(grid, x, y, cell),
-        MaterialId::Metal
-        | MaterialId::Gold
+        MaterialId::Metal => react_metal(grid, x, y, cell),
+        MaterialId::Gold
         | MaterialId::Steel
         | MaterialId::Copper
         | MaterialId::Coil
-        | MaterialId::Bearing => react_conductor(grid, x, y, cell),
+        | MaterialId::Bearing
+        | MaterialId::Lead
+        | MaterialId::Graphite
+        | MaterialId::ControlRod
+        | MaterialId::LiquidLead => react_conductor(grid, x, y, cell),
+        MaterialId::Uranium => react_radioactive(grid, x, y, cell, 95, true),
+        MaterialId::Plutonium => react_radioactive(grid, x, y, cell, 35, true),
+        MaterialId::Radium => react_radioactive(grid, x, y, cell, 260, false),
+        MaterialId::Neutron => react_neutron(grid, x, y, cell),
+        MaterialId::NuclearWaste => react_nuclear_waste(grid, x, y, cell),
+        MaterialId::Mutant => react_mutant(grid, x, y, cell),
         MaterialId::Silicon => {
             if is_solid_conductor(cell) || cell.life > 0 {
                 react_conductor(grid, x, y, cell)
@@ -533,12 +720,19 @@ pub fn apply_reactions_for_cell(grid: &mut WorldGrid, x: i32, y: i32) -> bool {
 fn step_burning_cell(grid: &mut WorldGrid, x: i32, y: i32, mut cell: Cell) -> bool {
     grid.wake_pixel(x, y);
 
-    // Check 4-neighbors for extinguishing agents (Water / Cryo / Slime).
+    // Check 4-neighbors for extinguishing agents (Water / Cryo / Slime / CO2 / Nitrogen).
     for (dx, dy) in DIRS4 {
         let nx = x + dx;
         let ny = y + dy;
         if let Some(n) = grid.get(nx, ny) {
-            if matches!(n.mat, MaterialId::Water | MaterialId::Cryo | MaterialId::Slime) {
+            if matches!(
+                n.mat,
+                MaterialId::Water
+                    | MaterialId::Cryo
+                    | MaterialId::Slime
+                    | MaterialId::Co2
+                    | MaterialId::Nitrogen
+            ) {
                 cell.flags &= !FLAG_BURNING;
                 cell.temp = 60;
                 cell.life = 0;
@@ -734,7 +928,7 @@ fn react_fire(grid: &mut WorldGrid, x: i32, y: i32) -> bool {
                 grid.set_mat(x, y, MaterialId::Smoke);
                 return true;
             }
-            MaterialId::Slime => {
+            MaterialId::Slime | MaterialId::Co2 | MaterialId::Nitrogen => {
                 grid.set_mat(x, y, MaterialId::Smoke);
                 return true;
             }
@@ -1092,6 +1286,16 @@ fn react_acid(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
             neutralize_acid_alkali(grid, x, y, cell.temp, nx, ny, n.temp);
             return true;
         }
+        // Acid + Limestone -> fizzes into CO2 + Water!
+        if n.mat == MaterialId::Limestone {
+            grid.wake_pixel(x, y);
+            if grid.rand_chance(1, 3) {
+                grid.set_mat(nx, ny, MaterialId::Co2);
+                grid.set_mat(x, y, MaterialId::Water);
+                return true;
+            }
+            continue;
+        }
         let resist = n.mat.props().acid_resistance;
         // 100% immune materials (Glass, Bedrock, Diamond, Cloner, Void, Acid, Water, Lava, Cryo, gases).
         if resist >= 100 {
@@ -1104,10 +1308,12 @@ fn react_acid(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
         let dissolve_chance = (100 - resist) as u32;
         if grid.rand_chance(dissolve_chance, 150) {
             let fume_roll = grid.rand_u8();
-            let byproduct = if fume_roll < 55 {
-                MaterialId::Methane
-            } else if fume_roll < 100 {
+            let byproduct = if fume_roll < 50 {
+                MaterialId::Co2
+            } else if fume_roll < 85 {
                 MaterialId::Smoke
+            } else if fume_roll < 110 {
+                MaterialId::Steam
             } else {
                 MaterialId::Air
             };
@@ -1896,7 +2102,7 @@ fn react_c4(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
 /// Ultra-light rising Hydrogen gas: explodes violently (`radius 13, power 95`, or rocket-grade
 /// `radius 16, power 125` if touching Oxygen!) on ANY Fire, Spark, Lava, Torch, Plasma, Ember, or burning cell!
 fn react_hydrogen(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
-    let mut ignited = cell.temp >= 240;
+    let mut ignited = cell.temp >= 750;
     let mut has_oxygen = false;
 
     for (dx, dy) in DIRS8 {
@@ -1908,6 +2114,9 @@ fn react_hydrogen(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
                 ignited = true;
             }
         }
+    }
+    if has_oxygen && cell.temp >= 240 {
+        ignited = true;
     }
 
     if ignited {
@@ -1950,25 +2159,36 @@ fn react_spark(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
             continue;
         }
 
-        // Water electrolysis: Spark splits Water into rising Hydrogen + Oxygen (~1 in 3 chance)!
+        // Water electrolysis: Spark spends its energy splitting Water into cool rising Hydrogen + Oxygen
+        // (consuming the Spark so it does NOT immediately detonate the freshly split gases!).
         if n.mat == MaterialId::Water && grid.rand_chance(1, 3) {
             let (first, second) = if grid.rand_bool() {
                 (MaterialId::Hydrogen, MaterialId::Oxygen)
             } else {
                 (MaterialId::Oxygen, MaterialId::Hydrogen)
             };
-            grid.set_mat(nx, ny, first);
+            set_mat_with_temp(grid, nx, ny, first, 24);
+            // Consume the Spark into Air (or the second gas if no other Air/Water neighbor).
+            let mut placed_second = false;
             for (odx, ody) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
                 let ax = nx + odx;
                 let ay = ny + ody;
-                if let Some(adj) = grid.get(ax, ay) {
-                    if matches!(adj.mat, MaterialId::Air | MaterialId::Water) {
-                        grid.set_mat(ax, ay, second);
-                        break;
-                    }
+                if (ax != x || ay != y)
+                    && grid
+                        .get(ax, ay)
+                        .is_some_and(|adj| matches!(adj.mat, MaterialId::Air | MaterialId::Water))
+                {
+                    set_mat_with_temp(grid, ax, ay, second, 24);
+                    placed_second = true;
+                    break;
                 }
             }
-            continue;
+            if placed_second {
+                grid.set_mat(x, y, MaterialId::Air);
+            } else {
+                set_mat_with_temp(grid, x, y, second, 24);
+            }
+            return true;
         }
 
         // Conduct into solid conductors (including heated Silicon >= 60°C) if not in cooldown.
@@ -2031,7 +2251,21 @@ fn react_conductor(grid: &mut WorldGrid, x: i32, y: i32, mut cell: Cell) -> bool
                     c.updated_tick = tick_bit;
                 }
                 grid.wake_pixel(nx, ny);
-            } else if n_props.conductive && n.mat.is_liquid() && grid.rand_chance(1, 5) {
+            } else if n.mat == MaterialId::Water && grid.rand_chance(1, 14) {
+                // Clean low-voltage electrolysis: splits Water gently into Hydrogen / Oxygen
+                // without arcing sparks that would immediately detonate the gases!
+                let gas = if (x + y) & 1 == 0 {
+                    MaterialId::Hydrogen
+                } else {
+                    MaterialId::Oxygen
+                };
+                set_mat_with_temp(grid, nx, ny, gas, 22);
+            } else if n_props.conductive
+                && n.mat.is_liquid()
+                && n.mat != MaterialId::Water
+                && n.mat != MaterialId::HeavyWater
+                && grid.rand_chance(1, 5)
+            {
                 if let Some(above) = grid.get(nx, ny - 1) {
                     if above.mat == MaterialId::Air {
                         let var = grid.rand_u8();
@@ -2047,19 +2281,11 @@ fn react_conductor(grid: &mut WorldGrid, x: i32, y: i32, mut cell: Cell) -> bool
                     | MaterialId::C4
                     | MaterialId::Nitro
                     | MaterialId::Gunpowder
-                    | MaterialId::Methane
-                    | MaterialId::Hydrogen
                     | MaterialId::Firework
                     | MaterialId::Fuse
                     | MaterialId::Oil
             ) {
                 ignite_cell(grid, nx, ny);
-            } else if n.mat == MaterialId::Air && cell.life == 14 && grid.rand_chance(1, 12) {
-                let var = grid.rand_u8();
-                let mut spark = Cell::new(MaterialId::Spark, var);
-                spark.life = 3 + (grid.rand_u8() as u16 % 3);
-                spark.updated_tick = tick_bit;
-                grid.set(nx, ny, spark);
             }
         }
     }
@@ -2091,7 +2317,15 @@ fn react_battery(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
                     c.updated_tick = tick_bit;
                 }
                 grid.wake_pixel(nx, ny);
-            } else if matches!(n.mat, MaterialId::Water | MaterialId::Acid | MaterialId::Mercury) {
+            } else if n.mat == MaterialId::Water && grid.rand_chance(1, 3) {
+                // Clean direct electrolysis from Battery terminals in Water!
+                let gas = if dx <= 0 {
+                    MaterialId::Hydrogen
+                } else {
+                    MaterialId::Oxygen
+                };
+                set_mat_with_temp(grid, nx, ny, gas, 22);
+            } else if matches!(n.mat, MaterialId::Acid | MaterialId::Mercury) {
                 if let Some(above) = grid.get(nx, ny - 1) {
                     if above.mat == MaterialId::Air && grid.rand_chance(1, 2) {
                         let var = grid.rand_u8();
@@ -2457,7 +2691,7 @@ fn react_algae(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
             continue;
         };
         if dx.abs() + dy.abs() == 1 {
-            if n.mat == MaterialId::Acid {
+            if matches!(n.mat, MaterialId::Acid | MaterialId::Chlorine) {
                 grid.set_mat(x, y, MaterialId::Mud);
                 return true;
             }
@@ -2534,7 +2768,12 @@ fn react_bacteria(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
         };
         if matches!(
             n.mat,
-            MaterialId::Acid | MaterialId::Alkali | MaterialId::Fire | MaterialId::Lava | MaterialId::Plasma
+            MaterialId::Acid
+                | MaterialId::Alkali
+                | MaterialId::Chlorine
+                | MaterialId::Fire
+                | MaterialId::Lava
+                | MaterialId::Plasma
         ) {
             let remnant = if grid.rand_chance(1, 3) {
                 MaterialId::Smoke
@@ -2612,7 +2851,12 @@ fn react_yeast(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
         let Some(n) = grid.get(nx, ny) else {
             continue;
         };
-        if dx.abs() + dy.abs() == 1 && matches!(n.mat, MaterialId::Acid | MaterialId::Fire) {
+        if dx.abs() + dy.abs() == 1
+            && matches!(
+                n.mat,
+                MaterialId::Acid | MaterialId::Chlorine | MaterialId::Fire
+            )
+        {
             grid.set_mat(x, y, MaterialId::Air);
             return true;
         }
@@ -2657,7 +2901,11 @@ fn react_yeast(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
 }
 
 fn react_explosive(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
-    let temp_thresh = if cell.mat == MaterialId::Nitro { 180 } else { 260 };
+    let temp_thresh = match cell.mat {
+        MaterialId::Nitro => 180,
+        MaterialId::Methane => 750,
+        _ => 260,
+    };
     if cell.temp > temp_thresh {
         return ignite_cell(grid, x, y);
     }
@@ -2671,5 +2919,712 @@ fn react_explosive(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
             }
         }
     }
+    false
+}
+
+/// Metal (`Металл`): conducts electricity and slowly rusts (`1 in 220`) into `Rust` when touching
+/// both `Water` and `Air`/`Oxygen`.
+fn react_metal(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
+    let mut has_water = false;
+    let mut has_air_or_o2 = false;
+    for (dx, dy) in DIRS8 {
+        if let Some(n) = grid.get(x + dx, y + dy) {
+            if n.mat == MaterialId::Water {
+                has_water = true;
+            } else if matches!(n.mat, MaterialId::Air | MaterialId::Oxygen) {
+                has_air_or_o2 = true;
+            }
+        }
+    }
+    if has_water && has_air_or_o2 {
+        grid.wake_pixel(x, y);
+        if grid.rand_chance(1, 220) {
+            set_mat_with_temp(grid, x, y, MaterialId::Rust, cell.temp);
+            return true;
+        }
+    }
+    react_conductor(grid, x, y, cell)
+}
+
+/// Smother adjacent `Fire`, `Ember`, and `FLAG_BURNING` cells (shared by `Co2` and `Nitrogen`).
+fn smother_adjacent_flames(grid: &mut WorldGrid, x: i32, y: i32) {
+    for (dx, dy) in DIRS4 {
+        let nx = x + dx;
+        let ny = y + dy;
+        let Some(n) = grid.get(nx, ny) else {
+            continue;
+        };
+        if n.mat == MaterialId::Fire {
+            let remnant = if grid.rand_bool() {
+                MaterialId::Smoke
+            } else {
+                MaterialId::Air
+            };
+            grid.set_mat(nx, ny, remnant);
+            grid.wake_pixel(x, y);
+        } else if n.mat == MaterialId::Ember {
+            grid.set_mat(nx, ny, MaterialId::Ash);
+            grid.wake_pixel(x, y);
+        } else if (n.flags & FLAG_BURNING) != 0 && n.mat != MaterialId::Napalm {
+            if let Some(c) = grid.get_mut(nx, ny) {
+                c.flags &= !FLAG_BURNING;
+                c.life = 0;
+                c.temp = c.temp.min(120);
+            }
+            grid.wake_pixel(nx, ny);
+            grid.wake_pixel(x, y);
+        }
+    }
+}
+
+/// Carbon dioxide (`CO2`): smothers flames/embers/burning cells and is consumed by `Algae`/`Plant`
+/// (with `Water` nearby) during photosynthesis to produce `Oxygen`.
+fn react_co2(grid: &mut WorldGrid, x: i32, y: i32) -> bool {
+    smother_adjacent_flames(grid, x, y);
+
+    let mut photo_pos: Option<(i32, i32)> = None;
+    for (dx, dy) in DIRS4 {
+        let nx = x + dx;
+        let ny = y + dy;
+        if let Some(n) = grid.get(nx, ny) {
+            if matches!(n.mat, MaterialId::Algae | MaterialId::Plant) {
+                photo_pos = Some((nx, ny));
+                break;
+            }
+        }
+    }
+
+    if let Some((px, py)) = photo_pos {
+        let has_water = DIRS8.iter().any(|&(dx, dy)| {
+            grid.get(px + dx, py + dy)
+                .is_some_and(|n| n.mat == MaterialId::Water)
+                || grid
+                    .get(x + dx, y + dy)
+                    .is_some_and(|n| n.mat == MaterialId::Water)
+        });
+        if has_water {
+            grid.wake_pixel(x, y);
+            if grid.rand_chance(1, 16) {
+                grid.set_mat(x, y, MaterialId::Oxygen);
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Nitrogen (`Азот`): inert atmospheric gas that smothers adjacent `Fire`, `Ember`, and burning cells.
+fn react_nitrogen(grid: &mut WorldGrid, x: i32, y: i32) -> bool {
+    smother_adjacent_flames(grid, x, y);
+    false
+}
+
+/// Chlorine (`Хлор`): reacts exothermically with `Sodium` -> `Salt` (`+120°C`), reacts with
+/// `Hydrogen` (under `Spark`/`Fire`/`Glowstone`/`temp > 120`) -> `Acid`, and kills microbes.
+fn react_chlorine(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
+    let mut has_light_or_heat = cell.temp > 120;
+    for (dx, dy) in DIRS8 {
+        if let Some(n) = grid.get(x + dx, y + dy) {
+            if matches!(
+                n.mat,
+                MaterialId::Spark
+                    | MaterialId::Fire
+                    | MaterialId::Glowstone
+                    | MaterialId::Plasma
+                    | MaterialId::Torch
+                    | MaterialId::Lava
+            ) {
+                has_light_or_heat = true;
+                break;
+            }
+        }
+    }
+
+    let start = (grid.rand_u8() as usize) & 3;
+    for i in 0..4 {
+        let (dx, dy) = DIRS4[(start + i) & 3];
+        let nx = x + dx;
+        let ny = y + dy;
+        let Some(n) = grid.get(nx, ny) else {
+            continue;
+        };
+        match n.mat {
+            MaterialId::Sodium => {
+                let hot = cell.temp.max(n.temp).saturating_add(120).min(1200);
+                set_mat_with_temp(grid, nx, ny, MaterialId::Salt, hot);
+                if grid.rand_bool() {
+                    set_mat_with_temp(grid, x, y, MaterialId::Salt, hot);
+                } else {
+                    set_mat_with_temp(grid, x, y, MaterialId::Air, hot);
+                }
+                return true;
+            }
+            MaterialId::Hydrogen => {
+                if has_light_or_heat || n.temp > 120 {
+                    let hot = cell.temp.max(n.temp).saturating_add(110).min(1200);
+                    set_mat_with_temp(grid, x, y, MaterialId::Acid, hot);
+                    set_mat_with_temp(grid, nx, ny, MaterialId::Air, hot);
+                    return true;
+                }
+            }
+            MaterialId::Bacteria | MaterialId::Yeast => {
+                grid.set_mat(nx, ny, MaterialId::Air);
+                grid.wake_pixel(x, y);
+            }
+            MaterialId::Mutant => {
+                grid.set_mat(nx, ny, MaterialId::Smoke);
+                grid.wake_pixel(x, y);
+            }
+            MaterialId::Algae => {
+                grid.set_mat(nx, ny, MaterialId::Mud);
+                grid.wake_pixel(x, y);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Calcium Carbide (`Карбид`): hydrolysis with `Water` -> `Lime` + rising `Methane` (`+90°C`).
+fn react_carbide(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
+    let start = (grid.rand_u8() as usize) & 3;
+    for i in 0..4 {
+        let (dx, dy) = DIRS4[(start + i) & 3];
+        let nx = x + dx;
+        let ny = y + dy;
+        if let Some(n) = grid.get(nx, ny) {
+            if n.mat == MaterialId::Water {
+                let hot = cell.temp.max(n.temp).saturating_add(90).min(600);
+                set_mat_with_temp(grid, x, y, MaterialId::Lime, hot);
+                set_mat_with_temp(grid, nx, ny, MaterialId::Methane, hot.min(180));
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Quicklime (`Известь`): exothermic slaking with `Water` (`+220°C`). If also touching `Sand` or
+/// `Gravel`, hardens into `Concrete`; otherwise turns into hot `Mud`/`Water` + `Steam`.
+fn react_lime(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
+    let mut water_pos: Option<(i32, i32, i16)> = None;
+    let mut agg_pos: Option<(i32, i32)> = None;
+
+    let start = (grid.rand_u8() as usize) & 3;
+    for i in 0..4 {
+        let (dx, dy) = DIRS4[(start + i) & 3];
+        let nx = x + dx;
+        let ny = y + dy;
+        if let Some(n) = grid.get(nx, ny) {
+            if n.mat == MaterialId::Water && water_pos.is_none() {
+                water_pos = Some((nx, ny, n.temp));
+            }
+        }
+    }
+
+    let Some((wx, wy, wtemp)) = water_pos else {
+        return false;
+    };
+
+    for (dx, dy) in DIRS8 {
+        let nx = x + dx;
+        let ny = y + dy;
+        if let Some(n) = grid.get(nx, ny) {
+            if matches!(n.mat, MaterialId::Sand | MaterialId::Gravel) {
+                agg_pos = Some((nx, ny));
+                break;
+            }
+        }
+    }
+
+    let hot = cell.temp.max(wtemp).saturating_add(220).min(900);
+    if let Some((ax, ay)) = agg_pos {
+        set_mat_with_temp(grid, x, y, MaterialId::Concrete, hot);
+        set_mat_with_temp(grid, ax, ay, MaterialId::Concrete, hot);
+        set_mat_with_temp(grid, wx, wy, MaterialId::Steam, hot.max(140));
+    } else {
+        let slurry = if grid.rand_bool() {
+            MaterialId::Mud
+        } else {
+            MaterialId::Water
+        };
+        let slurry_temp = if slurry == MaterialId::Water {
+            95
+        } else {
+            hot
+        };
+        set_mat_with_temp(grid, x, y, slurry, slurry_temp);
+        set_mat_with_temp(grid, wx, wy, MaterialId::Steam, hot.max(150));
+    }
+    true
+}
+
+/// Returns `true` if `mat` is a non-opaque/non-rock neighbor that exposes a radioactive cell
+/// (cave, reactor, fluid, fissile core, or living biomass). Buried ore surrounded purely by
+/// solid Stone/Lead/Concrete/Dirt sleeps at 0% CPU.
+#[inline]
+fn is_radioactive_exposure_neighbor(mat: MaterialId) -> bool {
+    matches!(
+        mat,
+        MaterialId::Air
+            | MaterialId::Water
+            | MaterialId::HeavyWater
+            | MaterialId::Graphite
+            | MaterialId::Uranium
+            | MaterialId::Plutonium
+            | MaterialId::Neutron
+            | MaterialId::Mutant
+            | MaterialId::NuclearWaste
+            | MaterialId::Algae
+            | MaterialId::Plant
+            | MaterialId::Bacteria
+            | MaterialId::Slime
+            | MaterialId::Fungus
+            | MaterialId::Yeast
+            | MaterialId::Leaves
+    )
+}
+
+/// Returns `true` if `mat` is biological matter that mutates into `Mutant` under ionizing radiation.
+#[inline]
+fn is_mutable_bio(mat: MaterialId) -> bool {
+    matches!(
+        mat,
+        MaterialId::Plant
+            | MaterialId::Algae
+            | MaterialId::Bacteria
+            | MaterialId::Slime
+            | MaterialId::Fungus
+            | MaterialId::Yeast
+            | MaterialId::Leaves
+    )
+}
+
+/// Spontaneous neutron emission and nearby bio-mutation for `Uranium` (1 in 95),
+/// `Plutonium` (1 in 35), and `Radium` (1 in 260).
+///
+/// Only wakes and emits when touching at least one exposed neighbor so buried ore in solid rock
+/// sleeps cleanly at 0% CPU.
+fn react_radioactive(
+    grid: &mut WorldGrid,
+    x: i32,
+    y: i32,
+    cell: Cell,
+    emit_denom: u32,
+    is_conductor: bool,
+) -> bool {
+    let mut exposed = false;
+    let mut bio_target: Option<(i32, i32)> = None;
+
+    let start = (grid.rand_u8() as usize) % DIRS8.len();
+    for i in 0..DIRS8.len() {
+        let (dx, dy) = DIRS8[(start + i) % DIRS8.len()];
+        let nx = x + dx;
+        let ny = y + dy;
+        if let Some(n) = grid.get(nx, ny) {
+            if is_radioactive_exposure_neighbor(n.mat) {
+                exposed = true;
+            }
+            if bio_target.is_none() && is_mutable_bio(n.mat) {
+                bio_target = Some((nx, ny));
+            }
+        }
+    }
+
+    if exposed {
+        grid.wake_pixel(x, y);
+
+        if let Some((bx, by)) = bio_target {
+            if grid.rand_chance(1, 12) {
+                set_mat_with_temp(grid, bx, by, MaterialId::Mutant, 28);
+            }
+        }
+
+        if grid.rand_chance(1, emit_denom) {
+            let n_start = (grid.rand_u8() as usize) % DIRS8.len();
+            for i in 0..DIRS8.len() {
+                let (dx, dy) = DIRS8[(n_start + i) % DIRS8.len()];
+                let nx = x + dx;
+                let ny = y + dy;
+                if let Some(n) = grid.get(nx, ny) {
+                    if matches!(
+                        n.mat,
+                        MaterialId::Air | MaterialId::Water | MaterialId::HeavyWater
+                    ) {
+                        spawn_neutron(grid, nx, ny);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if is_conductor {
+        react_conductor(grid, x, y, cell)
+    } else {
+        false
+    }
+}
+
+/// Helper: spawn a glowing droplet of `NuclearWaste` into an adjacent `Air`/`Water` cell.
+#[inline]
+fn spawn_nuclear_waste_near(grid: &mut WorldGrid, cx: i32, cy: i32, temp: i16) {
+    let start = (grid.rand_u8() as usize) % DIRS8.len();
+    for i in 0..DIRS8.len() {
+        let (dx, dy) = DIRS8[(start + i) % DIRS8.len()];
+        let nx = cx + dx;
+        let ny = cy + dy;
+        if let Some(adj) = grid.get(nx, ny) {
+            if matches!(adj.mat, MaterialId::Air | MaterialId::Water) {
+                set_mat_with_temp(grid, nx, ny, MaterialId::NuclearWaste, temp);
+                break;
+            }
+        }
+    }
+}
+
+/// Fast/thermal `Neutron` interactions:
+/// - `ControlRod` / `Lead` / `LiquidLead`: absorbs cleanly into `Air` (`+15°C` to absorber).
+/// - `Mutant`: absorbs the neutron and bursts 2-3 new `Mutant` shoots into nearby Air/Water!
+/// - `Plant` / `Algae` / `Bacteria` / `Slime` / `Fungus` / `Yeast` / `Leaves`: mutates into `Mutant`!
+/// - `Water`: radiolysis (`1 in 12`) into `HeavyWater` or `Hydrogen` + `Oxygen` bubbles!
+/// - `Graphite` / `HeavyWater`: moderates (`flags |= FLAG_ACTIVE`, slows/scatters slightly).
+/// - `Uranium`: if moderated or `1 in 3` -> fission (`+450°C`, spawns 1-2 new `Neutron`s;
+///   at `temp >= 850°C` `1 in 10` spawns `NuclearWaste`).
+/// - `Plutonium`: supercritical fission (`+900°C`, spawns 2-3 new `Neutron`s; at `temp >= 850°C`
+///   `1 in 10` spawns `NuclearWaste`; at `temp >= 1400°C` triggers nuclear blast with fallout).
+fn react_neutron(grid: &mut WorldGrid, x: i32, y: i32, mut cell: Cell) -> bool {
+    grid.wake_pixel(x, y);
+
+    // 1. Check neutron absorbers first so control rods and lead shielding reliably stop flux.
+    for (dx, dy) in DIRS8 {
+        let nx = x + dx;
+        let ny = y + dy;
+        let Some(n) = grid.get(nx, ny) else {
+            continue;
+        };
+        if matches!(
+            n.mat,
+            MaterialId::ControlRod | MaterialId::Lead | MaterialId::LiquidLead
+        ) {
+            if let Some(c) = grid.get_mut(nx, ny) {
+                c.temp = c.temp.saturating_add(15).min(3000);
+            }
+            grid.wake_pixel(nx, ny);
+            grid.set_mat(x, y, MaterialId::Air);
+            return true;
+        }
+    }
+
+    // 2. Check fissile cores, biological mutation targets, water radiolysis, and moderators.
+    let start = (grid.rand_u8() as usize) % DIRS8.len();
+    for i in 0..DIRS8.len() {
+        let (dx, dy) = DIRS8[(start + i) % DIRS8.len()];
+        let nx = x + dx;
+        let ny = y + dy;
+        let Some(n) = grid.get(nx, ny) else {
+            continue;
+        };
+        match n.mat {
+            MaterialId::Uranium => {
+                let moderated = (cell.flags & FLAG_ACTIVE) != 0;
+                if moderated || grid.rand_chance(1, 3) {
+                    let new_temp = n.temp.saturating_add(450).min(3000);
+                    if let Some(c) = grid.get_mut(nx, ny) {
+                        c.temp = new_temp;
+                    }
+                    grid.wake_pixel(nx, ny);
+                    grid.set_mat(x, y, MaterialId::Air);
+
+                    if new_temp >= 850 && grid.rand_chance(1, 10) {
+                        spawn_nuclear_waste_near(grid, nx, ny, 140);
+                    }
+
+                    let to_spawn = if grid.rand_bool() { 2 } else { 1 };
+                    let mut spawned = 0;
+                    let s_start = (grid.rand_u8() as usize) % DIRS8.len();
+                    for j in 0..DIRS8.len() {
+                        if spawned >= to_spawn {
+                            break;
+                        }
+                        let (sdx, sdy) = DIRS8[(s_start + j) % DIRS8.len()];
+                        let sx = nx + sdx;
+                        let sy = ny + sdy;
+                        if let Some(adj) = grid.get(sx, sy) {
+                            if matches!(
+                                adj.mat,
+                                MaterialId::Air | MaterialId::Water | MaterialId::HeavyWater
+                            ) {
+                                spawn_neutron(grid, sx, sy);
+                                spawned += 1;
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+            MaterialId::Plutonium => {
+                let new_temp = n.temp.saturating_add(900).min(3000);
+                if let Some(c) = grid.get_mut(nx, ny) {
+                    c.temp = new_temp;
+                }
+                grid.wake_pixel(nx, ny);
+                grid.set_mat(x, y, MaterialId::Air);
+
+                if new_temp >= 850 && grid.rand_chance(1, 10) {
+                    spawn_nuclear_waste_near(grid, nx, ny, 160);
+                }
+
+                if new_temp >= 1400 {
+                    queue_explosion(grid, nx, ny, 26, 215);
+                }
+
+                let to_spawn = if grid.rand_bool() { 3 } else { 2 };
+                let mut spawned = 0;
+                let s_start = (grid.rand_u8() as usize) % DIRS8.len();
+                for j in 0..DIRS8.len() {
+                    if spawned >= to_spawn {
+                        break;
+                    }
+                    let (sdx, sdy) = DIRS8[(s_start + j) % DIRS8.len()];
+                    let sx = nx + sdx;
+                    let sy = ny + sdy;
+                    if let Some(adj) = grid.get(sx, sy) {
+                        if matches!(
+                            adj.mat,
+                            MaterialId::Air | MaterialId::Water | MaterialId::HeavyWater
+                        ) {
+                            spawn_neutron(grid, sx, sy);
+                            spawned += 1;
+                        }
+                    }
+                }
+                return true;
+            }
+            MaterialId::Mutant => {
+                // Mutant feeds on radiation: absorbs the neutron and bursts 2-3 new Mutant shoots!
+                grid.set_mat(x, y, MaterialId::Air);
+                let to_burst = if grid.rand_bool() { 3 } else { 2 };
+                let mut spawned = 0;
+                let s_start = (grid.rand_u8() as usize) % DIRS8.len();
+                for j in 0..DIRS8.len() {
+                    if spawned >= to_burst {
+                        break;
+                    }
+                    let (sdx, sdy) = DIRS8[(s_start + j) % DIRS8.len()];
+                    let sx = nx + sdx;
+                    let sy = ny + sdy;
+                    if let Some(adj) = grid.get(sx, sy) {
+                        if matches!(adj.mat, MaterialId::Air | MaterialId::Water) {
+                            set_mat_with_temp(grid, sx, sy, MaterialId::Mutant, 30);
+                            spawned += 1;
+                        }
+                    }
+                }
+                return true;
+            }
+            mat if is_mutable_bio(mat) => {
+                set_mat_with_temp(grid, nx, ny, MaterialId::Mutant, 28);
+                grid.set_mat(x, y, MaterialId::Air);
+                return true;
+            }
+            MaterialId::Water => {
+                // Water radiolysis & Cherenkov: enrich into HeavyWater, or in cool water (< 90°C)
+                // gently release non-exploding Hydrogen / Oxygen bubbles (never detonating hot reactors!).
+                if grid.rand_chance(1, 12) {
+                    if n.temp >= 90 || grid.rand_chance(3, 4) {
+                        set_mat_with_temp(grid, nx, ny, MaterialId::HeavyWater, n.temp.max(25));
+                    } else {
+                        let gas = if grid.rand_bool() {
+                            MaterialId::Hydrogen
+                        } else {
+                            MaterialId::Oxygen
+                        };
+                        set_mat_with_temp(grid, nx, ny, gas, 28);
+                    }
+                    break;
+                }
+            }
+            MaterialId::Graphite | MaterialId::HeavyWater => {
+                if (cell.flags & FLAG_ACTIVE) == 0 {
+                    cell.flags |= FLAG_ACTIVE;
+                    let mut vx = cell.vx.clamp(-1, 1);
+                    let mut vy = cell.vy.clamp(-1, 1);
+                    if grid.rand_chance(1, 3) {
+                        vx = (grid.rand_u8() % 3) as i8 - 1;
+                        vy = (grid.rand_u8() % 3) as i8 - 1;
+                    }
+                    if vx == 0 && vy == 0 {
+                        vx = if grid.rand_bool() { 1 } else { -1 };
+                    }
+                    cell.vx = vx;
+                    cell.vy = vy;
+                    if let Some(c) = grid.get_mut(x, y) {
+                        c.flags = cell.flags;
+                        c.vx = cell.vx;
+                        c.vy = cell.vy;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
+}
+
+/// Nuclear Waste (`Отходы`): glowing hot radioactive liquid (`>= 85°C`) that corrodes or mutates
+/// adjacent organic matter into `Mutant` and emits occasional `Neutron`s (`1 in 180`) when exposed.
+fn react_nuclear_waste(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
+    if cell.temp < 85 {
+        if let Some(c) = grid.get_mut(x, y) {
+            c.temp = 85;
+        }
+    }
+
+    let mut exposed = false;
+    let start = (grid.rand_u8() as usize) % DIRS8.len();
+    for i in 0..DIRS8.len() {
+        let (dx, dy) = DIRS8[(start + i) % DIRS8.len()];
+        let nx = x + dx;
+        let ny = y + dy;
+        let Some(n) = grid.get(nx, ny) else {
+            continue;
+        };
+        if is_radioactive_exposure_neighbor(n.mat) {
+            exposed = true;
+        }
+        if is_mutable_bio(n.mat) {
+            grid.wake_pixel(x, y);
+            if grid.rand_chance(1, 14) {
+                if grid.rand_chance(3, 5) {
+                    set_mat_with_temp(grid, nx, ny, MaterialId::Mutant, 30);
+                } else {
+                    grid.set_mat(nx, ny, MaterialId::Smoke);
+                }
+            }
+        } else if matches!(n.mat, MaterialId::Wood | MaterialId::Grass) {
+            grid.wake_pixel(x, y);
+            if grid.rand_chance(1, 18) {
+                if grid.rand_chance(2, 5) {
+                    set_mat_with_temp(grid, nx, ny, MaterialId::Mutant, 30);
+                } else {
+                    let remnant = if grid.rand_bool() {
+                        MaterialId::Smoke
+                    } else {
+                        MaterialId::Ash
+                    };
+                    grid.set_mat(nx, ny, remnant);
+                }
+            }
+        }
+    }
+
+    if exposed {
+        grid.wake_pixel(x, y);
+        if grid.rand_chance(1, 180) {
+            let n_start = (grid.rand_u8() as usize) % DIRS8.len();
+            for i in 0..DIRS8.len() {
+                let (dx, dy) = DIRS8[(n_start + i) % DIRS8.len()];
+                let nx = x + dx;
+                let ny = y + dy;
+                if let Some(n) = grid.get(nx, ny) {
+                    if matches!(
+                        n.mat,
+                        MaterialId::Air | MaterialId::Water | MaterialId::HeavyWater
+                    ) {
+                        spawn_neutron(grid, nx, ny);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Bioluminescent `Mutant` (`Мутант`):
+/// - Easily killed/burned by `Fire`, `Lava`, `Acid`, or `Chlorine`.
+/// - Slowly crawls/grows into adjacent organic matter (`Wood`, `Dirt`, `Grass`, `Plant`, `Leaves`,
+///   `Algae`, `Bacteria`, `Slime`, `Fungus`, `Water`) with a local 5x5 density cap (`< 9`) so it
+///   forms glowing alien hives without lagging the world.
+fn react_mutant(grid: &mut WorldGrid, x: i32, y: i32, cell: Cell) -> bool {
+    if cell.temp >= 220 {
+        grid.set_mat(x, y, MaterialId::Ash);
+        return true;
+    }
+
+    // 1. Vulnerable to Fire, Lava, Acid, and Chlorine!
+    for (dx, dy) in DIRS4 {
+        let nx = x + dx;
+        let ny = y + dy;
+        let Some(n) = grid.get(nx, ny) else {
+            continue;
+        };
+        match n.mat {
+            MaterialId::Fire | MaterialId::Lava => {
+                if !ignite_cell(grid, x, y) {
+                    grid.set_mat(x, y, MaterialId::Fire);
+                }
+                return true;
+            }
+            MaterialId::Acid | MaterialId::Chlorine => {
+                grid.set_mat(x, y, MaterialId::Smoke);
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Look for adjacent organic food to slowly grow into.
+    let mut food_target: Option<(i32, i32)> = None;
+    let start = (grid.rand_u8() as usize) % DIRS8.len();
+    for i in 0..DIRS8.len() {
+        let (dx, dy) = DIRS8[(start + i) % DIRS8.len()];
+        let nx = x + dx;
+        let ny = y + dy;
+        if let Some(n) = grid.get(nx, ny) {
+            if matches!(
+                n.mat,
+                MaterialId::Wood
+                    | MaterialId::Dirt
+                    | MaterialId::Grass
+                    | MaterialId::Plant
+                    | MaterialId::Leaves
+                    | MaterialId::Algae
+                    | MaterialId::Bacteria
+                    | MaterialId::Slime
+                    | MaterialId::Fungus
+                    | MaterialId::Water
+            ) {
+                food_target = Some((nx, ny));
+                break;
+            }
+        }
+    }
+
+    if let Some((fx, fy)) = food_target {
+        // Local 5x5 density cap (< 9) so hives stay organic and fast.
+        let mut local_mutants = 0u8;
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                if grid
+                    .get(x + dx, y + dy)
+                    .is_some_and(|c| c.mat == MaterialId::Mutant)
+                {
+                    local_mutants += 1;
+                }
+            }
+        }
+        if local_mutants < 9 {
+            grid.wake_pixel(x, y);
+            if grid.rand_chance(1, 36) {
+                set_mat_with_temp(grid, fx, fy, MaterialId::Mutant, 28);
+            }
+        }
+    }
+
     false
 }

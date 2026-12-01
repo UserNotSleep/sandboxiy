@@ -161,11 +161,34 @@ pub fn update_camera_and_shortcuts(
 
     if keys.just_pressed(KeyCode::KeyV) {
         state.thermal_vision = !state.thermal_vision;
+        if state.thermal_vision {
+            state.radiation_vision = false;
+        }
         toast.show(if state.thermal_vision {
             "Тепловизор: ВКЛ"
         } else {
             "Тепловизор: ВЫКЛ"
         });
+    }
+
+    if keys.just_pressed(KeyCode::KeyX) {
+        state.radiation_vision = !state.radiation_vision;
+        if state.radiation_vision {
+            state.thermal_vision = false;
+        }
+        toast.show(if state.radiation_vision {
+            "Радиационное видение: ВКЛ"
+        } else {
+            "Радиационное видение: ВЫКЛ"
+        });
+    }
+
+    if keys.just_pressed(KeyCode::KeyI) {
+        state.inventory_open = !state.inventory_open;
+    }
+
+    if state.inventory_open && keys.just_pressed(KeyCode::Escape) {
+        state.inventory_open = false;
     }
 
     if keys.just_pressed(KeyCode::KeyH) {
@@ -198,7 +221,7 @@ pub fn update_camera_and_shortcuts(
         toast.show(format!("Форма кисти: {}", state.brush_shape.label()));
     }
 
-    // Hotbar keys 1..=9
+    // Hotbar keys 1..=9, 0 (10 slots)
     let digit_keys = [
         KeyCode::Digit1,
         KeyCode::Digit2,
@@ -209,10 +232,12 @@ pub fn update_camera_and_shortcuts(
         KeyCode::Digit7,
         KeyCode::Digit8,
         KeyCode::Digit9,
+        KeyCode::Digit0,
     ];
     for (i, &kc) in digit_keys.iter().enumerate() {
         if keys.just_pressed(kc) {
             let mat = state.hotbar[i];
+            state.active_hotbar_slot = i;
             state.selected_material = mat;
             state.active_category = mat.props().category;
             if matches!(state.brush_mode, BrushMode::Erase) {
@@ -230,7 +255,7 @@ pub fn update_camera_and_shortcuts(
     if !ui_ptr.over_ui && scroll_y.abs() > 0.01 {
         if ctrl || state.camera_mode == CameraMode::FreeCam {
             let factor = if scroll_y > 0.0 { 0.88 } else { 1.14 };
-            rig.target_zoom = (rig.target_zoom * factor).clamp(0.14, 0.50);
+            rig.target_zoom = (rig.target_zoom * factor).clamp(0.14, 0.56);
         } else {
             let delta = if scroll_y > 0.0 { 1 } else { -1 };
             state.brush_radius = (state.brush_radius + delta).clamp(1, 36);
@@ -344,6 +369,7 @@ pub fn update_cursor_and_brush(
     let Some(cursor_screen) = window.cursor_position() else {
         hovered.world_pos = None;
         hovered.material = None;
+        hovered.radiation = 0.0;
         state.last_paint_pos = None;
         return;
     };
@@ -357,9 +383,11 @@ pub fn update_cursor_and_brush(
     if let Some(cell) = grid.get(gp.x, gp.y) {
         hovered.material = Some(cell.mat);
         hovered.temp = cell.temp;
+        hovered.radiation = crate::player::sample_radiation_at(&grid, gp.x, gp.y);
     } else {
         hovered.material = None;
         hovered.temp = 20;
+        hovered.radiation = 0.0;
     }
 
     if ui_ptr.over_ui {
@@ -447,7 +475,7 @@ pub fn update_cursor_and_brush(
 
     let supports_line = !matches!(
         state.brush_mode,
-        BrushMode::Bomb | BrushMode::Vacuum | BrushMode::Vortex
+        BrushMode::Bomb | BrushMode::Vacuum | BrushMode::Vortex | BrushMode::NeutronBeam
     );
 
     // Start Shift straight-line anchor on LMB press.
@@ -467,6 +495,7 @@ pub fn update_cursor_and_brush(
             BrushMode::Bomb => Color::srgba(1.0, 0.25, 0.15, 0.95),
             BrushMode::Vacuum => Color::srgba(0.32, 0.95, 0.85, 0.92),
             BrushMode::Vortex => Color::srgba(0.76, 0.44, 1.0, 0.95),
+            BrushMode::NeutronBeam => Color::srgba(0.35, 1.0, 0.85, 0.92),
             _ => {
                 let c = state.selected_material.props().base_color;
                 Color::srgba(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.9)
@@ -578,13 +607,26 @@ pub fn update_cursor_and_brush(
         return;
     }
 
-    // Continuous field tools: Vacuum & Vortex
+    // Continuous field tools: Vacuum, Vortex & NeutronBeam
     if effective_mode == BrushMode::Vacuum {
         apply_vacuum(&mut grid, &mut inventory, gp.x, gp.y, state.brush_radius);
         return;
     }
     if effective_mode == BrushMode::Vortex {
         apply_vortex(&mut grid, gp.x, gp.y, state.brush_radius);
+        return;
+    }
+    if effective_mode == BrushMode::NeutronBeam {
+        let drag_dir = state.last_paint_pos.map_or(IVec2::ZERO, |prev| gp - prev);
+        apply_neutron_beam(
+            &mut grid,
+            gp.x,
+            gp.y,
+            state.brush_radius,
+            state.brush_shape,
+            drag_dir,
+        );
+        state.last_paint_pos = Some(gp);
         return;
     }
 
@@ -816,8 +858,90 @@ fn apply_brush_stamp(
                         grid.wake_pixel(px, py);
                     }
                 }
-                BrushMode::Bomb | BrushMode::Vacuum | BrushMode::Vortex => {}
+                BrushMode::Bomb
+                | BrushMode::Vacuum
+                | BrushMode::Vortex
+                | BrushMode::NeutronBeam => {}
             }
+        }
+    }
+}
+
+/// Emits 2–4 fast `MaterialId::Neutron` particles per tick inside the brush area
+/// (only into `Air`, `Water`, `HeavyWater`, `Glass`, or `Steam`) with lively non-zero
+/// velocities in `-2..=2` and `life` in `55..=85`.
+fn apply_neutron_beam(
+    grid: &mut WorldGrid,
+    cx: i32,
+    cy: i32,
+    brush_radius: i32,
+    shape: BrushShape,
+    drag_dir: IVec2,
+) {
+    let r = brush_radius.max(0);
+    let r_sq = r * r;
+    let span = r * 2 + 1;
+    let count = 2 + (grid.rand_u8() % 3) as usize; // 2..=4 particles per tick
+
+    for _ in 0..count {
+        for _attempt in 0..6 {
+            let (dx, dy) = if r == 0 {
+                (0, 0)
+            } else {
+                let dx = (grid.next_rand() as i32).rem_euclid(span) - r;
+                let dy = (grid.next_rand() as i32).rem_euclid(span) - r;
+                let in_shape = match shape {
+                    BrushShape::Square => true,
+                    BrushShape::Circle | BrushShape::Spray => dx * dx + dy * dy <= r_sq,
+                };
+                if !in_shape {
+                    continue;
+                }
+                (dx, dy)
+            };
+
+            let px = cx + dx;
+            let py = cy + dy;
+            let Some(existing) = grid.get(px, py) else {
+                continue;
+            };
+            if !matches!(
+                existing.mat,
+                MaterialId::Air
+                    | MaterialId::Water
+                    | MaterialId::HeavyWater
+                    | MaterialId::Glass
+                    | MaterialId::Steam
+            ) {
+                continue;
+            }
+
+            let (mut vx, mut vy) = if drag_dir != IVec2::ZERO && grid.rand_chance(2, 3) {
+                let jx = (grid.rand_u8() % 3) as i32 - 1;
+                let jy = (grid.rand_u8() % 3) as i32 - 1;
+                (
+                    (drag_dir.x.signum() * 2 + jx).clamp(-2, 2) as i8,
+                    (drag_dir.y.signum() * 2 + jy).clamp(-2, 2) as i8,
+                )
+            } else {
+                (
+                    (grid.rand_u8() % 5) as i8 - 2,
+                    (grid.rand_u8() % 5) as i8 - 2,
+                )
+            };
+            if vx == 0 && vy == 0 {
+                vx = if grid.rand_bool() { 2 } else { -2 };
+                vy = if grid.rand_bool() { 1 } else { -1 };
+            }
+            let life = 55 + (grid.rand_u8() as u16 % 31); // 55..=85
+
+            grid.set_mat(px, py, MaterialId::Neutron);
+            if let Some(n) = grid.get_mut(px, py) {
+                n.vx = vx;
+                n.vy = vy;
+                n.life = life;
+            }
+            break;
         }
     }
 }
